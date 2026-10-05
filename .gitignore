@@ -1,0 +1,13 @@
+# build artifacts
+hintbox
+*.o
+
+# generated protocol code (rebuilt from protocols/ by make)
+src/layer-shell.h
+src/layer-shell-protocol.c
+src/virtual-pointer.h
+src/virtual-pointer-protocol.c
+src/xdg-output.h
+src/xdg-output-protocol.c
+src/xdg-shell.h
+src/xdg-shell-protocol.c
