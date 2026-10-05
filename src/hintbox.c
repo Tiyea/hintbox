@@ -71,6 +71,7 @@ static int registry_roundtrip_done = 0;
 static struct wl_surface *hint_surface;
 static struct zwlr_layer_surface_v1 *hint_layer;
 static struct wl_buffer *hint_buffer;
+static int hint_configured = 0;
 
 static struct wl_surface *grab_surface;
 static struct zwlr_layer_surface_v1 *grab_layer;
@@ -105,13 +106,8 @@ static void check_display(void)
 
 static void dispatch_roundtrip(void)
 {
-	while (wl_display_prepare_read(dpy) != 0)
-		wl_display_dispatch_pending(dpy);
-	wl_display_flush(dpy);
-	if (wl_display_read_events(dpy) < 0)
-		die("wayland read error");
+	wl_display_roundtrip(dpy);
 	check_display();
-	wl_display_dispatch_pending(dpy);
 }
 
 /* ---------------- registry ---------------- */
@@ -221,6 +217,45 @@ static void hex_to_rgb(const char *hex, double *r, double *g, double *b)
 	*b = (v & 0xff) / 255.0;
 }
 
+/* ---------------- layer surface configure ---------------- */
+
+/*
+ * The layer-shell protocol forbids attaching a buffer before the first
+ * configure event has been acked. So every layer surface here commits empty
+ * first, waits for configure, acks it, and only then attaches its buffer.
+ */
+static void layer_configure(void *data, struct zwlr_layer_surface_v1 *ls,
+			    uint32_t serial, uint32_t w, uint32_t h)
+{
+	(void)data; (void)w; (void)h;
+	zwlr_layer_surface_v1_ack_configure(ls, serial);
+	hint_configured = 1;
+}
+
+static void layer_closed(void *data, struct zwlr_layer_surface_v1 *ls)
+{
+	(void)data; (void)ls;
+	running = 0;
+}
+
+static const struct zwlr_layer_surface_v1_listener layer_surface_listener = {
+	.configure = layer_configure,
+	.closed = layer_closed,
+};
+
+/* ack-only variant for the grab surface (it never gets a buffer) */
+static void grab_configure(void *data, struct zwlr_layer_surface_v1 *ls,
+			   uint32_t serial, uint32_t w, uint32_t h)
+{
+	(void)data; (void)w; (void)h;
+	zwlr_layer_surface_v1_ack_configure(ls, serial);
+}
+
+static const struct zwlr_layer_surface_v1_listener grab_surface_listener = {
+	.configure = grab_configure,
+	.closed = layer_closed,
+};
+
 /* ---------------- hints ---------------- */
 
 struct hint {
@@ -276,6 +311,22 @@ static void draw_hints(struct hint *hints, size_t n)
 					 ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
 					 ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
 	zwlr_layer_surface_v1_set_exclusive_zone(hint_layer, -1);
+	zwlr_layer_surface_v1_add_listener(hint_layer, &layer_surface_listener, NULL);
+	wl_surface_commit(hint_surface); /* empty commit: triggers the configure */
+
+	/*
+	 * Block until the compositor configures the surface, then ack (done in
+	 * the listener) and attach the buffer. Attaching before configure is a
+	 * protocol error ("layerSurface was not configured, but a buffer was
+	 * attached").
+	 */
+	hint_configured = 0;
+	while (!hint_configured) {
+		wl_display_flush(dpy);
+		if (wl_display_dispatch(dpy) < 0)
+			die("dispatch failed waiting for configure");
+		check_display();
+	}
 	wl_surface_attach(hint_surface, hint_buffer, 0, 0);
 	wl_surface_commit(hint_surface);
 }
@@ -402,6 +453,7 @@ static void make_grab_surface(void)
 	zwlr_layer_surface_v1_set_exclusive_zone(grab_layer, -1);
 	zwlr_layer_surface_v1_set_keyboard_interactivity(
 		grab_layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+	zwlr_layer_surface_v1_add_listener(grab_layer, &grab_surface_listener, NULL);
 	wl_surface_commit(grab_surface);
 }
 
@@ -487,6 +539,12 @@ int main(void)
 	/* Round 1: bind globals */
 	dispatch_roundtrip();
 	registry_roundtrip_done = 1;
+
+#ifdef HINTBOX_DEBUG
+	fprintf(stderr, "hintbox: compositor=%p shm=%p seat=%p layer_shell=%p vptr_mgr=%p xdg_output_mgr=%p\n",
+		(void *)compositor, (void *)shm, (void *)seat, (void *)layer_shell,
+		(void *)vptr_mgr, (void *)xdg_output_mgr);
+#endif
 
 	if (!compositor || !shm || !seat || !layer_shell || !vptr_mgr)
 		die("missing wayland globals (need compositor, shm, seat, zwlr_layer_shell_v1, zwlr_virtual_pointer_manager_v1)");
