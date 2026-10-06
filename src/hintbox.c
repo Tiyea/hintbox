@@ -464,17 +464,19 @@ static void walk(AtspiAccessible *node, int depth)
 		g_object_unref(st);
 
 	/*
-	 * focus filter: skip elements owned by a non-focused app. Match by pid
-	 * OR by class name — Chromium registers its AT-SPI app with a child
-	 * process's pid, so pid matching alone rejects the focused browser;
-	 * the class name ("brave-browser" vs AT-SPI name "Brave") is reliable.
+	 * focus filter: hint ONLY the focused app. Done at the APPLICATION
+	 * level (desktop's children), not per-node: node names are widget
+	 * names (a PDF title, a tab label), not app names — matching them
+	 * rejects everything (the bug that gave okular 0 hints). Chromium's
+	 * renderer children also carry different pids than the registered
+	 * app, so per-node pid checks break too.
 	 */
 	if (focus_pid) {
 		guint app_pid = atspi_accessible_get_process_id(node, NULL);
-		if (app_pid && app_pid != (guint)focus_pid) {
-			/* pid mismatch: allow a class-name match instead */
+		if (role == ATSPI_ROLE_APPLICATION && app_pid &&
+		    app_pid != (guint)focus_pid) {
 			if (!name_matches(atspi_accessible_get_name(node, NULL)))
-				return;
+				return; /* non-focused app: skip its whole tree */
 		}
 	}
 
