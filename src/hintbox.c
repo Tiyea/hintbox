@@ -381,7 +381,7 @@ static void get_focused_window(int previous)
 	focus_pid = 0;
 	focus_class[0] = 0;
 
-	FILE *p = popen("hintbox-focused-pids 2>/dev/null", "r");
+	FILE *p = popen("/home/tiyea/.local/bin/hintbox-focused-pids 2>/dev/null", "r");
 	if (!p)
 		return;
 	char buf[256];
