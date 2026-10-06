@@ -330,24 +330,26 @@ static void draw_hints(struct hint *hints, size_t n)
 }
 
 /*
- * Which window is focused right now? Read it from Hyprland (the pid of the
- * active window is what AT-SPI reports as the app's process id). Returns 0
- * when unknown — hint everything instead of nothing.
+ * Which window is focused? Pids come from the hintbox-focused-pids helper
+ * (hyprctl clients -j parsed properly): it prints "cur prev" — the focused
+ * window and the previous one in focus history. The previous one matters
+ * because launching hintbox from a terminal leaves the terminal focused,
+ * and the honest answer for a terminal is "no hints" — but the app the
+ * user was just working in is what they meant. 0 when unknown.
  */
-static pid_t get_focused_pid(void)
+static pid_t get_focused_pid(int previous)
 {
-	FILE *p = popen("hyprctl activewindow -j 2>/dev/null", "r");
+	FILE *p = popen("hintbox-focused-pids 2>/dev/null", "r");
 	if (!p)
 		return 0;
-	char buf[4096];
+	char buf[64];
 	size_t n = fread(buf, 1, sizeof buf - 1, p);
 	pclose(p);
 	buf[n] = 0;
 
-	char *pid_str = strstr(buf, "\"pid\":");
-	if (!pid_str)
-		return 0;
-	return (pid_t)atoi(pid_str + 6);
+	int cur = 0, prev = 0;
+	sscanf(buf, "%d %d", &cur, &prev);
+	return previous ? (pid_t)prev : (pid_t)cur;
 }
 /*
  * Roles whose elements a click lands on. Everything else (panels, fillers,
@@ -712,10 +714,14 @@ int main(void)
 	/*
 	 * Only hint the app that currently owns the focused window, so the
 	 * keybind is usable from any context (no hints over other apps).
-	 * When the focused app exposes no tree (terminal), 0 hints is the
+	 * Terminal-focused (launched from a terminal) falls back to the
+	 * previous window in focus history — the app the user was just
+	 * working in. When that app exposes no tree either, 0 hints is the
 	 * honest answer — hintbox exits with the message below.
 	 */
-	focus_pid = get_focused_pid();
+	focus_pid = get_focused_pid(0);
+	if (!focus_pid)
+		focus_pid = get_focused_pid(1);
 
 	/*
 	 * AT-SPI trees populate lazily: an app that just opened (or was just
@@ -728,9 +734,17 @@ int main(void)
 		die("cannot reach AT-SPI desktop (is the a11y bus running?)");
 
 	walk(desktop, 0);
+	if (nr_hints == 0 && focus_pid) {
+		/* focused app has no tree? try the previous window's app once */
+		pid_t prev = get_focused_pid(1);
+		if (prev && prev != focus_pid) {
+			focus_pid = prev;
+			walk(desktop, 0);
+		}
+	}
 	for (int tries = 0; nr_hints == 0 && tries < 15; tries++) {
 		usleep(100 * 1000);
-		focus_pid = get_focused_pid(); /* focus may land late */
+		focus_pid = get_focused_pid(0); /* focus may land late */
 		walk(desktop, 0);
 	}
 	assign_labels();
