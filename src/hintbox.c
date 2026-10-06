@@ -82,6 +82,9 @@ static struct xkb_state *xkb_state;
 static int running = 1;
 static int exit_code = 0;
 
+/* Only hint the currently focused app (0 = hint everything) */
+static pid_t focus_pid = 0;
+
 /* AT-SPI: the accessible widget tree we hint over */
 static GMainLoop *a11y_loop;
 
@@ -327,6 +330,26 @@ static void draw_hints(struct hint *hints, size_t n)
 }
 
 /*
+ * Which window is focused right now? Read it from Hyprland (the pid of the
+ * active window is what AT-SPI reports as the app's process id). Returns 0
+ * when unknown — hint everything instead of nothing.
+ */
+static pid_t get_focused_pid(void)
+{
+	FILE *p = popen("hyprctl activewindow -j 2>/dev/null", "r");
+	if (!p)
+		return 0;
+	char buf[4096];
+	size_t n = fread(buf, 1, sizeof buf - 1, p);
+	pclose(p);
+	buf[n] = 0;
+
+	char *pid_str = strstr(buf, "\"pid\":");
+	if (!pid_str)
+		return 0;
+	return (pid_t)atoi(pid_str + 6);
+}
+/*
  * Roles whose elements a click lands on. Everything else (panels, fillers,
  * labels, unknown) is skipped — this is what makes hints land on real
  * clickables instead of an arbitrary screen grid.
@@ -402,6 +425,13 @@ static void walk(AtspiAccessible *node, int depth)
 	gboolean enabled = st && atspi_state_set_contains(st, ATSPI_STATE_ENABLED);
 	if (st)
 		g_object_unref(st);
+
+	/* focus filter: skip elements owned by a non-focused app */
+	if (focus_pid) {
+		guint app_pid = atspi_accessible_get_process_id(node, NULL);
+		if (app_pid && app_pid != (guint)focus_pid)
+			return;
+	}
 
 	if (is_clickable_role(role) && showing &&
 	    ((role != ATSPI_ROLE_ENTRY && role != ATSPI_ROLE_TEXT &&
@@ -680,6 +710,14 @@ int main(void)
 		die("did not receive keymap");
 
 	/*
+	 * Only hint the app that currently owns the focused window, so the
+	 * keybind is usable from any context (no hints over other apps).
+	 * When the focused app exposes no tree (terminal), 0 hints is the
+	 * honest answer — hintbox exits with the message below.
+	 */
+	focus_pid = get_focused_pid();
+
+	/*
 	 * AT-SPI trees populate lazily: an app that just opened (or was just
 	 * focused) may not have exposed its window yet. Poll briefly before
 	 * giving up so launching hintbox right after opening a window works.
@@ -692,6 +730,7 @@ int main(void)
 	walk(desktop, 0);
 	for (int tries = 0; nr_hints == 0 && tries < 15; tries++) {
 		usleep(100 * 1000);
+		focus_pid = get_focused_pid(); /* focus may land late */
 		walk(desktop, 0);
 	}
 	assign_labels();
