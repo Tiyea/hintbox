@@ -284,7 +284,7 @@ static const struct zwlr_layer_surface_v1_listener layer_surface_listener = {
 struct hint {
 	AtspiAccessible *acc;                    /* owning element, or NULL */
 	int x, y;                                /* badge position, surface-local */
-	int target_x, target_y;                  /* click position, screen coords */
+	int target_x, target_y;                  /* click position, output-local */
 	char label[3];
 };
 
