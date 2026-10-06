@@ -535,9 +535,10 @@ static void walk(AtspiAccessible *node, int depth)
 			AtspiRect *r = atspi_component_get_extents(
 				comp, ATSPI_COORD_TYPE_SCREEN, &err);
 			if (!err && r && rect_visible(r)) {
-				int target_x = r->x + r->width / 2;
-				int target_y = r->y + r->height / 2;
-				/* Badge is local to this output; target remains screen-global. */
+				/* Both coordinates are local to this output; warp_and_click
+				 * adds the output origin when sending the virtual pointer event. */
+				int target_x = r->x - out_x + r->width / 2;
+				int target_y = r->y - out_y + r->height / 2;
 				int badge_x = r->x - out_x;
 				int badge_y = r->y - out_y;
 				if (badge_x + HINT_SIZE > scr_w) badge_x = scr_w - HINT_SIZE;
