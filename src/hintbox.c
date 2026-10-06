@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <stdarg.h>
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -88,8 +89,30 @@ static GMainLoop *a11y_loop;
 
 /* ---------------- helpers ---------------- */
 
+/*
+ * Always-on log: Hyprland discards a bind's stdout/stderr, so a launch from
+ * the keybind is invisible otherwise. One line per interesting step.
+ */
+static FILE *logfile;
+
+static void logf_(const char *fmt, ...)
+{
+	if (!logfile)
+		logfile = fopen("/tmp/hintbox.log", "a");
+	if (!logfile)
+		return;
+	va_list ap;
+	va_start(ap, fmt);
+	fprintf(logfile, "hintbox: ");
+	vfprintf(logfile, fmt, ap);
+	fprintf(logfile, "\n");
+	va_end(ap);
+	fflush(logfile);
+}
+
 static void die(const char *msg)
 {
+	logf_("%s", msg);
 	fprintf(stderr, "hintbox: %s\n", msg);
 	exit(1);
 }
@@ -574,6 +597,7 @@ static void kbd_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t
 		return;
 
 	xkb_keysym_t sym = xkb_state_key_get_one_sym(xkb_state, scancode + 8);
+	logf_("key: sym=%d scancode=%u", (int)sym, scancode);
 	if (sym == XKB_KEY_Escape) {
 		running = 0;
 		return;
@@ -767,6 +791,8 @@ int main(void)
 	get_focused_window(0);
 	if (!focus_pid)
 		get_focused_window(1);
+	logf_("focused pid=%d class='%s' (focus filter %s)",
+	      focus_pid, focus_class, focus_pid ? "active" : "INACTIVE - hinting everything");
 
 	/*
 	 * AT-SPI trees populate lazily: an app that just opened (or was just
@@ -779,19 +805,40 @@ int main(void)
 		die("cannot reach AT-SPI desktop (is the a11y bus running?)");
 
 	walk(desktop, 0);
+	logf_("walk #1 done: %zu hints", nr_hints);
 	if (nr_hints == 0 && focus_pid) {
 		/* focused app has no tree? try the previous window's app once */
 		pid_t cur = focus_pid;
+		char cur_class[128];
+		snprintf(cur_class, sizeof cur_class, "%s", focus_class);
 		get_focused_window(1);
-		if (focus_pid && focus_pid != cur)
+		if (focus_pid && focus_pid != cur) {
+			logf_("focused app has no tree: falling back to previous window pid=%d class='%s'",
+			      focus_pid, focus_class);
 			walk(desktop, 0);
+			logf_("walk #2 (fallback): %zu hints", nr_hints);
+			/* keep the fallback's focus for the poll loop */
+		} else {
+			focus_pid = cur;
+			snprintf(focus_class, sizeof focus_class, "%s", cur_class);
+		}
 	}
+	pid_t known_focus = focus_pid;
+	char known_class[128];
+	snprintf(known_class, sizeof known_class, "%s", focus_class);
 	for (int tries = 0; nr_hints == 0 && tries < 15; tries++) {
 		usleep(100 * 1000);
 		get_focused_window(0); /* focus may land late */
+		if (!focus_pid) {
+			/* hyprctl hiccup: keep the last known focus, never unfilter */
+			focus_pid = known_focus;
+			snprintf(focus_class, sizeof focus_class, "%s", known_class);
+		}
 		walk(desktop, 0);
 	}
 	assign_labels();
+
+	logf_("%zu hints collected", nr_hints);
 
 #ifdef HINTBOX_DEBUG
 	fprintf(stderr, "hintbox: %zu hints collected\n", nr_hints);
@@ -802,6 +849,7 @@ int main(void)
 
 	draw_hints(hints, nr_hints);
 	wl_display_flush(dpy);
+	logf_("overlay drawn (%dx%d at %d,%d), waiting for keyboard grab", scr_w, scr_h, out_x, out_y);
 
 	/* wait for the keyboard grab, then process keys */
 	int grab_tries = 0;
@@ -814,6 +862,7 @@ int main(void)
 		}
 		grab_tries++;
 	}
+	logf_("keyboard grab: %s after %d tries", got_keyboard_grab ? "acquired" : "TIMEOUT", grab_tries);
 
 	/* process events until a hint completes or Esc */
 	while (running) {
