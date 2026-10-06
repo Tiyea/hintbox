@@ -283,7 +283,8 @@ static const struct zwlr_layer_surface_v1_listener layer_surface_listener = {
 
 struct hint {
 	AtspiAccessible *acc;                    /* owning element, or NULL */
-	int x, y;
+	int x, y;                                /* badge position, surface-local */
+	int target_x, target_y;                  /* click position, screen coords */
 	char label[3];
 };
 
@@ -327,6 +328,16 @@ static void draw_hints(struct hint *hints, size_t n)
 
 	/* layer surface: full screen overlay, WITH exclusive keyboard grab */
 	hint_surface = wl_compositor_create_surface(compositor);
+
+	/*
+	 * This surface is for drawing and keyboard input only. An empty input
+	 * region lets virtual-pointer fallback clicks pass through to the app
+	 * underneath; without it, Okular's pointer clicks land on this overlay.
+	 */
+	struct wl_region *input_region = wl_compositor_create_region(compositor);
+	wl_surface_set_input_region(hint_surface, input_region);
+	wl_region_destroy(input_region);
+
 	hint_layer = zwlr_layer_shell_v1_get_layer_surface(layer_shell, hint_surface,
 							   wl_output,
 							   ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
@@ -454,14 +465,17 @@ static int is_clickable_role(AtspiRole role)
 }
 
 /* no room for another hint? stop the walk */
-static void add_hint(AtspiAccessible *acc, int x, int y)
+static void add_hint(AtspiAccessible *acc, int badge_x, int badge_y,
+		       int target_x, int target_y)
 {
 	if (nr_hints >= MAX_HINTS)
 		return;
 	struct hint *h = &hints[nr_hints++];
-	h->acc = acc;
-	h->x = x;
-	h->y = y;
+	h->acc = g_object_ref(acc);
+	h->x = badge_x;
+	h->y = badge_y;
+	h->target_x = target_x;
+	h->target_y = target_y;
 	h->label[0] = 0;
 }
 
@@ -520,9 +534,18 @@ static void walk(AtspiAccessible *node, int depth)
 		if (G_IS_OBJECT(comp)) {
 			AtspiRect *r = atspi_component_get_extents(
 				comp, ATSPI_COORD_TYPE_SCREEN, &err);
-			if (!err && r && rect_visible(r))
-				add_hint(node, r->x + r->width / 2,
-					 r->y + r->height / 2);
+			if (!err && r && rect_visible(r)) {
+				int target_x = r->x + r->width / 2;
+				int target_y = r->y + r->height / 2;
+				/* Badge is local to this output; target remains screen-global. */
+				int badge_x = r->x - out_x;
+				int badge_y = r->y - out_y;
+				if (badge_x + HINT_SIZE > scr_w) badge_x = scr_w - HINT_SIZE;
+				if (badge_y + HINT_SIZE > scr_h) badge_y = scr_h - HINT_SIZE;
+				if (badge_x < 0) badge_x = 0;
+				if (badge_y < 0) badge_y = 0;
+				add_hint(node, badge_x, badge_y, target_x, target_y);
+			}
 			if (err)
 				g_error_free(err);
 			if (r)
@@ -702,17 +725,22 @@ static void match_and_act(void)
 			    strcmp(type_buf, hints[i].label) == 0) {
 				/* invoke the accessible action directly — no pointer, no warp */
 				atspi_action_do_action(act, 0, &err);
-				if (err)
-					g_error_free(err);
-				running = 0;
-				return;
+				if (!err) {
+					logf_("matched %s: AT-SPI action invoked", type_buf);
+					running = 0;
+					return;
+				}
+				logf_("matched %s: AT-SPI action failed; falling back to pointer click", type_buf);
+				g_error_free(err);
 			}
 			if (err)
 				g_error_free(err);
 		}
 		if (strcmp(hints[i].label, type_buf) == 0) {
-			/* fallback: warp + click the hint center */
-			warp_and_click(hints[i].x, hints[i].y);
+			/* fallback: pass-through overlay, then warp + click the target center */
+			logf_("matched %s: pointer click at %d,%d", type_buf,
+			      hints[i].target_x, hints[i].target_y);
+			warp_and_click(hints[i].target_x, hints[i].target_y);
 			running = 0;
 			return;
 		}
@@ -726,6 +754,9 @@ static void match_and_act(void)
 
 static void cleanup(void)
 {
+	for (size_t i = 0; i < nr_hints; i++)
+		if (hints[i].acc)
+			g_object_unref(hints[i].acc);
 	if (hint_layer)
 		zwlr_layer_surface_v1_destroy(hint_layer);
 	if (hint_surface)
