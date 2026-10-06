@@ -37,12 +37,14 @@
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
 #include <cairo/cairo.h>
+#include <glib.h>
+#include <atspi/atspi.h>
 
 #include "layer-shell.h"
 #include "virtual-pointer.h"
 #include "xdg-output.h"
 
-#define MAX_HINTS 64
+#define MAX_HINTS 256
 #define HINT_SIZE 44
 #define FONT "sans-serif"
 #define BG "#1a1c24"
@@ -73,15 +75,15 @@ static struct zwlr_layer_surface_v1 *hint_layer;
 static struct wl_buffer *hint_buffer;
 static int hint_configured = 0;
 
-static struct wl_surface *grab_surface;
-static struct zwlr_layer_surface_v1 *grab_layer;
-
 static struct xkb_context *xkb_ctx;
 static struct xkb_keymap *xkb_map;
 static struct xkb_state *xkb_state;
 
 static int running = 1;
 static int exit_code = 0;
+
+/* AT-SPI: the accessible widget tree we hint over */
+static GMainLoop *a11y_loop;
 
 /* ---------------- helpers ---------------- */
 
@@ -217,7 +219,7 @@ static void hex_to_rgb(const char *hex, double *r, double *g, double *b)
 	*b = (v & 0xff) / 255.0;
 }
 
-/* ---------------- layer surface configure ---------------- */
+/* ---------------- hints ---------------- */
 
 /*
  * The layer-shell protocol forbids attaching a buffer before the first
@@ -243,25 +245,16 @@ static const struct zwlr_layer_surface_v1_listener layer_surface_listener = {
 	.closed = layer_closed,
 };
 
-/* ack-only variant for the grab surface (it never gets a buffer) */
-static void grab_configure(void *data, struct zwlr_layer_surface_v1 *ls,
-			   uint32_t serial, uint32_t w, uint32_t h)
-{
-	(void)data; (void)w; (void)h;
-	zwlr_layer_surface_v1_ack_configure(ls, serial);
-}
-
-static const struct zwlr_layer_surface_v1_listener grab_surface_listener = {
-	.configure = grab_configure,
-	.closed = layer_closed,
-};
-
-/* ---------------- hints ---------------- */
+/* ---------------- AT-SPI: collect clickable elements ---------------- */
 
 struct hint {
+	AtspiAccessible *acc;                    /* owning element, or NULL */
 	int x, y;
 	char label[3];
 };
+
+static struct hint hints[MAX_HINTS];
+static size_t nr_hints = 0;
 
 static void draw_hints(struct hint *hints, size_t n)
 {
@@ -298,7 +291,7 @@ static void draw_hints(struct hint *hints, size_t n)
 	}
 	cairo_destroy(cr);
 
-	/* layer surface: full screen overlay */
+	/* layer surface: full screen overlay, WITH exclusive keyboard grab */
 	hint_surface = wl_compositor_create_surface(compositor);
 	hint_layer = zwlr_layer_shell_v1_get_layer_surface(layer_shell, hint_surface,
 							   wl_output,
@@ -311,6 +304,8 @@ static void draw_hints(struct hint *hints, size_t n)
 					 ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
 					 ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
 	zwlr_layer_surface_v1_set_exclusive_zone(hint_layer, -1);
+	zwlr_layer_surface_v1_set_keyboard_interactivity(
+		hint_layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
 	zwlr_layer_surface_v1_add_listener(hint_layer, &layer_surface_listener, NULL);
 	wl_surface_commit(hint_surface); /* empty commit: triggers the configure */
 
@@ -331,37 +326,138 @@ static void draw_hints(struct hint *hints, size_t n)
 	wl_surface_commit(hint_surface);
 }
 
-/* Generate a two-letter grid of hints across the screen. */
-static size_t make_hints(struct hint *hints)
+/*
+ * Roles whose elements a click lands on. Everything else (panels, fillers,
+ * labels, unknown) is skipped — this is what makes hints land on real
+ * clickables instead of an arbitrary screen grid.
+ */
+static int is_clickable_role(AtspiRole role)
 {
-	const char *chars = "sadfjklewcmpgh";
-	const int nc = 9;                       /* columns */
-	const int nr = 3;                       /* rows -> 27 hints */
-	size_t n = 0;
+	switch (role) {
+	case ATSPI_ROLE_BUTTON:
+	case ATSPI_ROLE_CHECK_BOX:
+	case ATSPI_ROLE_RADIO_BUTTON:
+	case ATSPI_ROLE_LINK:
+	case ATSPI_ROLE_MENU:
+	case ATSPI_ROLE_MENU_ITEM:
+	case ATSPI_ROLE_CHECK_MENU_ITEM:
+	case ATSPI_ROLE_RADIO_MENU_ITEM:
+	case ATSPI_ROLE_PAGE_TAB:
+	case ATSPI_ROLE_COMBO_BOX:
+	case ATSPI_ROLE_ENTRY:
+	case ATSPI_ROLE_TEXT:
+	case ATSPI_ROLE_SLIDER:
+	case ATSPI_ROLE_SPIN_BUTTON:
+	case ATSPI_ROLE_SWITCH:
+	case ATSPI_ROLE_LIST_ITEM:
+	case ATSPI_ROLE_TREE_ITEM:
+	case ATSPI_ROLE_ICON:
+	case ATSPI_ROLE_TABLE_CELL:
+	case ATSPI_ROLE_SCROLL_BAR:
+		return 1;
+	default:
+		return 0;
+	}
+}
 
-	const int step_x = scr_w / nc;
-	const int step_y = scr_h / nr;
+/* no room for another hint? stop the walk */
+static void add_hint(AtspiAccessible *acc, int x, int y)
+{
+	if (nr_hints >= MAX_HINTS)
+		return;
+	struct hint *h = &hints[nr_hints++];
+	h->acc = acc;
+	h->x = x;
+	h->y = y;
+	h->label[0] = 0;
+}
 
-	for (int row = 0; row < nr; row++) {
-		for (int col = 0; col < nc; col++) {
-			struct hint *h = &hints[n++];
-			h->x = col * step_x + (step_x - HINT_SIZE) / 2;
-			h->y = row * step_y + (step_y - HINT_SIZE) / 2;
-			/* two letters: row-major over the char set */
-			h->label[0] = chars[col % strlen(chars)];
-			h->label[1] = chars[row + 3]; /* offset for variety */
-			h->label[2] = 0;
+static int rect_visible(AtspiRect *r)
+{
+	return r->width >= 8 && r->height >= 8 &&
+	       r->x + r->width > out_x && r->x < out_x + scr_w &&
+	       r->y + r->height > out_y && r->y < out_y + scr_h;
+}
+
+static void walk(AtspiAccessible *node, int depth)
+{
+	if (!node || nr_hints >= MAX_HINTS || depth > 25)
+		return;
+
+	GError *err = NULL;
+	AtspiRole role = atspi_accessible_get_role(node, &err);
+	if (err) {
+		g_error_free(err);
+		return;
+	}
+
+	/*
+	 * SHOWING gates whether THIS node is hintable, but never whether we
+	 * descend: application/desktop nodes don't carry SHOWING themselves,
+	 * and returning early on them would miss the whole tree (the bug that
+	 * collected 0 hints).
+	 */
+	AtspiStateSet *st = atspi_accessible_get_state_set(node);
+	gboolean showing = st && atspi_state_set_contains(st, ATSPI_STATE_SHOWING);
+	gboolean enabled = st && atspi_state_set_contains(st, ATSPI_STATE_ENABLED);
+	if (st)
+		g_object_unref(st);
+
+	if (is_clickable_role(role) && showing &&
+	    ((role != ATSPI_ROLE_ENTRY && role != ATSPI_ROLE_TEXT &&
+	      role != ATSPI_ROLE_PASSWORD_TEXT) || enabled)) {
+		AtspiComponent *comp = ATSPI_COMPONENT(node);
+		if (G_IS_OBJECT(comp)) {
+			AtspiRect *r = atspi_component_get_extents(
+				comp, ATSPI_COORD_TYPE_SCREEN, &err);
+			if (!err && r && rect_visible(r))
+				add_hint(node, r->x + r->width / 2,
+					 r->y + r->height / 2);
+			if (err)
+				g_error_free(err);
+			if (r)
+				g_boxed_free(ATSPI_TYPE_RECT, r);
 		}
 	}
-	return n;
+
+	gint n = atspi_accessible_get_child_count(node, &err);
+	if (err) {
+		g_error_free(err);
+		return;
+	}
+	for (gint i = 0; i < n && nr_hints < MAX_HINTS; i++) {
+		AtspiAccessible *child =
+			atspi_accessible_get_child_at_index(node, i, &err);
+		if (err) {
+			g_error_free(err);
+			err = NULL;
+			continue;
+		}
+		walk(child, depth + 1);
+		g_object_unref(child);
+	}
+}
+
+/*
+ * Two letters, row-major over the char set: aa ab ac … ae ba … — same
+ * distribution as Vimium's home-row-adjacent set.
+ */
+static const char HINT_CHARS[] = "sadfjklewcmpghioqrutynz";
+
+static void assign_labels(void)
+{
+	const int nc = (int)strlen(HINT_CHARS);
+	for (size_t i = 0; i < nr_hints; i++) {
+		hints[i].label[0] = HINT_CHARS[i / nc];
+		hints[i].label[1] = HINT_CHARS[i % nc];
+		hints[i].label[2] = 0;
+	}
 }
 
 /* ---------------- keyboard grab + input ---------------- */
 
 static char type_buf[4];                     /* accumulated hint keys */
 static size_t type_len = 0;
-static struct hint hints[MAX_HINTS];
-static size_t nr_hints;
 static int got_keyboard_grab = 0;
 
 static void kbd_keymap(void *data, struct wl_keyboard *k, uint32_t format, int32_t fd, uint32_t size)
@@ -412,7 +508,17 @@ static void kbd_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t
 	if (key[0] < 'a' || key[0] > 'z')
 		return;
 
-	if (type_len < sizeof type_buf - 1)
+	/* prefix filtering: only keys that could start/continue a hint */
+	if (type_len == 0) {
+		gboolean starts = FALSE;
+		for (size_t i = 0; i < nr_hints; i++)
+			if (hints[i].label[0] == key[0])
+				starts = TRUE;
+		if (!starts)
+			return;
+	}
+
+	if (type_len < 2)
 		type_buf[type_len++] = key[0];
 	type_buf[type_len] = 0;
 }
@@ -438,24 +544,6 @@ static const struct wl_keyboard_listener kbd_listener = {
 	.modifiers = kbd_modifiers,
 	.repeat_info = kbd_repeat,
 };
-
-/* Invisible 1x1 surface with exclusive keyboard interactivity = the grab. */
-static void make_grab_surface(void)
-{
-	grab_surface = wl_compositor_create_surface(compositor);
-	grab_layer = zwlr_layer_shell_v1_get_layer_surface(layer_shell, grab_surface,
-							   wl_output,
-							   ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
-							   "hintbox");
-	zwlr_layer_surface_v1_set_size(grab_layer, 1, 1);
-	zwlr_layer_surface_v1_set_anchor(grab_layer, 0);
-	zwlr_layer_surface_v1_set_margin(grab_layer, 0, 0, 0, 0);
-	zwlr_layer_surface_v1_set_exclusive_zone(grab_layer, -1);
-	zwlr_layer_surface_v1_set_keyboard_interactivity(
-		grab_layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
-	zwlr_layer_surface_v1_add_listener(grab_layer, &grab_surface_listener, NULL);
-	wl_surface_commit(grab_surface);
-}
 
 /* ---------------- pointer warp + click ---------------- */
 
@@ -495,9 +583,25 @@ static void match_and_act(void)
 		return; /* need both letters */
 
 	for (size_t i = 0; i < nr_hints; i++) {
+		if (hints[i].acc) {
+			GError *err = NULL;
+			AtspiAction *act = ATSPI_ACTION(hints[i].acc);
+			gint nactions = atspi_action_get_n_actions(act, &err);
+			if (!err && act && nactions > 0 &&
+			    strcmp(type_buf, hints[i].label) == 0) {
+				/* invoke the accessible action directly — no pointer, no warp */
+				atspi_action_do_action(act, 0, &err);
+				if (err)
+					g_error_free(err);
+				running = 0;
+				return;
+			}
+			if (err)
+				g_error_free(err);
+		}
 		if (strcmp(hints[i].label, type_buf) == 0) {
-			warp_and_click(hints[i].x + HINT_SIZE / 2,
-				       hints[i].y + HINT_SIZE / 2);
+			/* fallback: warp + click the hint center */
+			warp_and_click(hints[i].x, hints[i].y);
 			running = 0;
 			return;
 		}
@@ -515,20 +619,23 @@ static void cleanup(void)
 		zwlr_layer_surface_v1_destroy(hint_layer);
 	if (hint_surface)
 		wl_surface_destroy(hint_surface);
-	if (grab_layer)
-		zwlr_layer_surface_v1_destroy(grab_layer);
-	if (grab_surface)
-		wl_surface_destroy(grab_surface);
 	if (vptr)
 		zwlr_virtual_pointer_v1_destroy(vptr);
 	wl_display_flush(dpy);
 	wl_display_disconnect(dpy);
+	if (a11y_loop)
+		g_main_loop_unref(a11y_loop);
+	atspi_exit();
 }
 
 /* ---------------- main ---------------- */
 
 int main(void)
 {
+	/* AT-SPI needs a GLib main loop context for its D-Bus traffic */
+	atspi_init();
+	a11y_loop = g_main_loop_new(NULL, FALSE);
+
 	dpy = wl_display_connect(NULL);
 	if (!dpy)
 		die("cannot connect to wayland display");
@@ -572,9 +679,21 @@ int main(void)
 	if (!xkb_state)
 		die("did not receive keymap");
 
-	nr_hints = make_hints(hints);
+	nr_hints = 0;
+	AtspiAccessible *desktop = atspi_get_desktop(0);
+	if (!desktop)
+		die("cannot reach AT-SPI desktop (is the a11y bus running?)");
+	walk(desktop, 0);
+	assign_labels();
+
+#ifdef HINTBOX_DEBUG
+	fprintf(stderr, "hintbox: %zu hints collected\n", nr_hints);
+#endif
+
+	if (nr_hints == 0)
+		die("no clickable elements found on screen");
+
 	draw_hints(hints, nr_hints);
-	make_grab_surface();
 	wl_display_flush(dpy);
 
 	/* wait for the keyboard grab, then process keys */

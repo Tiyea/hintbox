@@ -1,7 +1,7 @@
 WAYLAND_SCANNER ?= wayland-scanner
-CFLAGS ?= -O2 -Wall -Wextra -std=c11
+CFLAGS ?= -O2 -Wall -Wextra -std=c11 $(shell pkg-config --cflags atspi-2 glib-2.0)
 LDFLAGS ?=
-LDLIBS = -lwayland-client -lxkbcommon -lcairo
+LDLIBS = -lwayland-client -lxkbcommon -lcairo $(shell pkg-config --libs atspi-2 glib-2.0 gobject-2.0)
 
 SRC = src/hintbox.c src/layer-shell-protocol.c src/virtual-pointer-protocol.c src/xdg-output-protocol.c src/xdg-shell-protocol.c
 HDR = src/layer-shell.h src/virtual-pointer.h src/xdg-output.h src/xdg-shell.h
