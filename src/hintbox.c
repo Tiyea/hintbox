@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -81,9 +82,6 @@ static struct xkb_state *xkb_state;
 
 static int running = 1;
 static int exit_code = 0;
-
-/* Only hint the currently focused app (0 = hint everything) */
-static pid_t focus_pid = 0;
 
 /* AT-SPI: the accessible widget tree we hint over */
 static GMainLoop *a11y_loop;
@@ -330,26 +328,63 @@ static void draw_hints(struct hint *hints, size_t n)
 }
 
 /*
- * Which window is focused? Pids come from the hintbox-focused-pids helper
- * (hyprctl clients -j parsed properly): it prints "cur prev" — the focused
+ * Which window is focused? The hintbox-focused-pids helper (hyprctl clients
+ * -j parsed properly) prints two lines: "<pid>\t<class>" for the focused
  * window and the previous one in focus history. The previous one matters
  * because launching hintbox from a terminal leaves the terminal focused,
  * and the honest answer for a terminal is "no hints" — but the app the
- * user was just working in is what they meant. 0 when unknown.
+ * user was just working in is what they meant. pid 0 when unknown.
+ *
+ * The class is kept too: Chromium registers its AT-SPI app with a child
+ * process's pid (the zygote), so pid matching alone rejects the focused
+ * browser; the class name ("brave-browser" vs AT-SPI name "Brave") is the
+ * reliable match.
  */
-static pid_t get_focused_pid(int previous)
+static pid_t focus_pid = 0;
+static char focus_class[128];
+
+static void get_focused_window(int previous)
 {
+	focus_pid = 0;
+	focus_class[0] = 0;
+
 	FILE *p = popen("hintbox-focused-pids 2>/dev/null", "r");
 	if (!p)
-		return 0;
-	char buf[64];
+		return;
+	char buf[256];
 	size_t n = fread(buf, 1, sizeof buf - 1, p);
 	pclose(p);
 	buf[n] = 0;
 
-	int cur = 0, prev = 0;
-	sscanf(buf, "%d %d", &cur, &prev);
-	return previous ? (pid_t)prev : (pid_t)cur;
+	char *line = buf;
+	if (previous) {
+		line = strchr(buf, '\n');
+		if (!line)
+			return;
+		line++;
+	}
+	char *tab = strchr(line, '\t');
+	if (!tab)
+		return;
+	*tab = 0;
+	focus_pid = (pid_t)atoi(line);
+	snprintf(focus_class, sizeof focus_class, "%s", tab + 1);
+	char *nl = strchr(focus_class, '\n');
+	if (nl)
+		*nl = 0;
+}
+
+/* case-insensitive substring match: "brave-browser" matches "Brave" */
+static int name_matches(const char *app_name)
+{
+	if (!focus_class[0] || !app_name || !app_name[0])
+		return 0;
+	char a[128], b[128];
+	snprintf(a, sizeof a, "%s", focus_class);
+	snprintf(b, sizeof b, "%s", app_name);
+	for (char *s = a; *s; s++) *s = (char)tolower(*s);
+	for (char *s = b; *s; s++) *s = (char)tolower(*s);
+	return strstr(a, b) != NULL || strstr(b, a) != NULL;
 }
 /*
  * Roles whose elements a click lands on. Everything else (panels, fillers,
@@ -428,11 +463,19 @@ static void walk(AtspiAccessible *node, int depth)
 	if (st)
 		g_object_unref(st);
 
-	/* focus filter: skip elements owned by a non-focused app */
+	/*
+	 * focus filter: skip elements owned by a non-focused app. Match by pid
+	 * OR by class name — Chromium registers its AT-SPI app with a child
+	 * process's pid, so pid matching alone rejects the focused browser;
+	 * the class name ("brave-browser" vs AT-SPI name "Brave") is reliable.
+	 */
 	if (focus_pid) {
 		guint app_pid = atspi_accessible_get_process_id(node, NULL);
-		if (app_pid && app_pid != (guint)focus_pid)
-			return;
+		if (app_pid && app_pid != (guint)focus_pid) {
+			/* pid mismatch: allow a class-name match instead */
+			if (!name_matches(atspi_accessible_get_name(node, NULL)))
+				return;
+		}
 	}
 
 	if (is_clickable_role(role) && showing &&
@@ -719,9 +762,9 @@ int main(void)
 	 * working in. When that app exposes no tree either, 0 hints is the
 	 * honest answer — hintbox exits with the message below.
 	 */
-	focus_pid = get_focused_pid(0);
+	get_focused_window(0);
 	if (!focus_pid)
-		focus_pid = get_focused_pid(1);
+		get_focused_window(1);
 
 	/*
 	 * AT-SPI trees populate lazily: an app that just opened (or was just
@@ -736,15 +779,14 @@ int main(void)
 	walk(desktop, 0);
 	if (nr_hints == 0 && focus_pid) {
 		/* focused app has no tree? try the previous window's app once */
-		pid_t prev = get_focused_pid(1);
-		if (prev && prev != focus_pid) {
-			focus_pid = prev;
+		pid_t cur = focus_pid;
+		get_focused_window(1);
+		if (focus_pid && focus_pid != cur)
 			walk(desktop, 0);
-		}
 	}
 	for (int tries = 0; nr_hints == 0 && tries < 15; tries++) {
 		usleep(100 * 1000);
-		focus_pid = get_focused_pid(0); /* focus may land late */
+		get_focused_window(0); /* focus may land late */
 		walk(desktop, 0);
 	}
 	assign_labels();
