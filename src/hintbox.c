@@ -679,11 +679,21 @@ int main(void)
 	if (!xkb_state)
 		die("did not receive keymap");
 
+	/*
+	 * AT-SPI trees populate lazily: an app that just opened (or was just
+	 * focused) may not have exposed its window yet. Poll briefly before
+	 * giving up so launching hintbox right after opening a window works.
+	 */
 	nr_hints = 0;
 	AtspiAccessible *desktop = atspi_get_desktop(0);
 	if (!desktop)
 		die("cannot reach AT-SPI desktop (is the a11y bus running?)");
+
 	walk(desktop, 0);
+	for (int tries = 0; nr_hints == 0 && tries < 15; tries++) {
+		usleep(100 * 1000);
+		walk(desktop, 0);
+	}
 	assign_labels();
 
 #ifdef HINTBOX_DEBUG
@@ -691,7 +701,7 @@ int main(void)
 #endif
 
 	if (nr_hints == 0)
-		die("no clickable elements found on screen");
+		die("no clickable elements found (apps that expose no a11y tree - like terminals - can't be hinted)");
 
 	draw_hints(hints, nr_hints);
 	wl_display_flush(dpy);
