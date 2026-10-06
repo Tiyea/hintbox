@@ -29,6 +29,7 @@
 #include <string.h>
 #include <ctype.h>
 #include <stdarg.h>
+#include <time.h>
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -101,9 +102,18 @@ static void logf_(const char *fmt, ...)
 		logfile = fopen("/tmp/hintbox.log", "a");
 	if (!logfile)
 		return;
+
+	/* timestamp so stale entries are obvious */
+	char ts[32];
+	struct timespec now;
+	clock_gettime(CLOCK_REALTIME, &now);
+	struct tm tm;
+	localtime_r(&now.tv_sec, &tm);
+	strftime(ts, sizeof ts, "%H:%M:%S", &tm);
+
 	va_list ap;
 	va_start(ap, fmt);
-	fprintf(logfile, "hintbox: ");
+	fprintf(logfile, "[%s.%03ld] hintbox: ", ts, now.tv_nsec / 1000000);
 	vfprintf(logfile, fmt, ap);
 	fprintf(logfile, "\n");
 	va_end(ap);
