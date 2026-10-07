@@ -512,6 +512,7 @@ static void draw_hints(struct hint *hs, size_t n)
  */
 static pid_t focus_pid = 0;
 static char focus_class[128];
+static int win_x = 0, win_y = 0;   /* focused window position (from Hyprland) */
 
 static void get_focused_window(int previous)
 {
@@ -533,15 +534,22 @@ static void get_focused_window(int previous)
 			return;
 		line++;
 	}
-	char *tab = strchr(line, '\t');
-	if (!tab)
-		return;
-	*tab = 0;
+	/* format: pid \t class \t x \t y */
+	char *t1 = strchr(line, '\t');
+	if (!t1) return;
+	*t1 = 0;
 	focus_pid = (pid_t)atoi(line);
-	snprintf(focus_class, sizeof focus_class, "%s", tab + 1);
+	char *t2 = strchr(t1 + 1, '\t');
+	if (!t2) { snprintf(focus_class, sizeof focus_class, "%s", t1 + 1); return; }
+	*t2 = 0;
+	snprintf(focus_class, sizeof focus_class, "%s", t1 + 1);
+	char *t3 = strchr(t2 + 1, '\t');
+	if (!t3) { win_x = atoi(t2 + 1); win_y = 0; return; }
+	*t3 = 0;
+	win_x = atoi(t2 + 1);
+	win_y = atoi(t3 + 1);
 	char *nl = strchr(focus_class, '\n');
-	if (nl)
-		*nl = 0;
+	if (nl) *nl = 0;
 }
 
 /* case-insensitive substring match: "brave-browser" matches "Brave" */
@@ -665,9 +673,13 @@ static void walk(AtspiAccessible *node, int depth)
 			AtspiRect *r = atspi_component_get_extents(
 				comp, ATSPI_COORD_TYPE_SCREEN, &err);
 			if (!err && r && rect_visible(r)) {
-				/* Both coordinate systems are output-local. */
-				int ex = r->x - out_x;
-				int ey = r->y - out_y;
+				/*
+				 * AT-SPI reports element rects relative to the
+				 * *window*, not the screen. Add the window's
+				 * Hyprland position to get output-local coords.
+				 */
+				int ex = win_x + r->x - out_x;
+				int ey = win_y + r->y - out_y;
 				int ew = r->width;
 				int eh = r->height;
 				int tx = ex + ew / 2;
