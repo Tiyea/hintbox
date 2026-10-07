@@ -171,7 +171,8 @@ static void registry_global(void *data, struct wl_registry *reg, uint32_t name,
 		wl_output = wl_registry_bind(reg, name, &wl_output_interface, 3);
 	} else if (!strcmp(iface, "zwlr_layer_shell_v1")) {
 		layer_shell = wl_registry_bind(reg, name,
-					       &zwlr_layer_shell_v1_interface, 2);
+					       &zwlr_layer_shell_v1_interface,
+					       version < 4 ? version : 4);
 	} else if (!strcmp(iface, "zwlr_virtual_pointer_manager_v1")) {
 		vptr_mgr = wl_registry_bind(reg, name,
 					    &zwlr_virtual_pointer_manager_v1_interface, 1);
@@ -482,7 +483,7 @@ static void draw_hints(struct hint *hs, size_t n)
 						 ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
 	zwlr_layer_surface_v1_set_exclusive_zone(hint_layer, -1);
 	zwlr_layer_surface_v1_set_keyboard_interactivity(
-		hint_layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+		hint_layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND);
 	zwlr_layer_surface_v1_add_listener(hint_layer, &layer_surface_listener, NULL);
 	wl_surface_commit(hint_surface);
 
