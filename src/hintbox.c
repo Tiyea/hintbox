@@ -30,6 +30,7 @@
 #include <ctype.h>
 #include <stdarg.h>
 #include <time.h>
+#include <math.h>
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -48,10 +49,12 @@
 #include "xdg-output.h"
 
 #define MAX_HINTS 256
-#define HINT_SIZE 44
+#define HINT_SIZE 32
+#define HINT_GAP 4
 #define FONT "sans-serif"
-#define BG "#1a1c24"
-#define FG "#fafafa"
+#define BG "#ffd76a"
+#define FG "#202124"
+#define BORDER "#a86f00"
 
 /* ---------------- globals ---------------- */
 
@@ -76,7 +79,10 @@ static int registry_roundtrip_done = 0;
 static struct wl_surface *hint_surface;
 static struct zwlr_layer_surface_v1 *hint_layer;
 static struct wl_buffer *hint_buffer;
+static cairo_surface_t *hint_csfc;
 static int hint_configured = 0;
+static char type_buf[4];
+static size_t type_len = 0;
 
 static struct xkb_context *xkb_ctx;
 static struct xkb_keymap *xkb_map;
@@ -285,55 +291,136 @@ struct hint {
 	AtspiAccessible *acc;                    /* owning element, or NULL */
 	int x, y;                                /* badge position, surface-local */
 	int target_x, target_y;                  /* click position, output-local */
+	int visible;
 	char label[3];
 };
 
 static struct hint hints[MAX_HINTS];
 static size_t nr_hints = 0;
 
-static void draw_hints(struct hint *hints, size_t n)
+static int hint_visible(const struct hint *h)
 {
-	cairo_surface_t *csfc;
-	shm_pool_buffer(scr_w, scr_h, &csfc, &hint_buffer);
-	cairo_t *cr = cairo_create(csfc);
+	return h->visible && (type_len == 0 ||
+		!strncmp(h->label, type_buf, type_len));
+}
 
-	/* fully transparent background */
+static int rects_overlap(int ax, int ay, int bx, int by)
+{
+	return ax < bx + HINT_SIZE + HINT_GAP &&
+	       ax + HINT_SIZE + HINT_GAP > bx &&
+	       ay < by + HINT_SIZE + HINT_GAP &&
+	       ay + HINT_SIZE + HINT_GAP > by;
+}
+
+/* Put each badge near its real target, without ever overlapping another badge. */
+static void place_hints(void)
+{
+	const int step = HINT_SIZE + HINT_GAP;
+	for (size_t i = 0; i < nr_hints; i++) {
+		struct hint *h = &hints[i];
+		h->visible = 0;
+		int desired_x = h->target_x - HINT_SIZE / 2;
+		int desired_y = h->target_y - HINT_SIZE / 2;
+
+		/* Search an expanding square around the target. */
+		for (int radius = 0; radius <= 12 && !h->visible; radius++) {
+			for (int dy = -radius; dy <= radius && !h->visible; dy++) {
+				for (int dx = -radius; dx <= radius; dx++) {
+					if (radius > 0 && abs(dx) != radius && abs(dy) != radius)
+						continue;
+					int x = desired_x + dx * step;
+					int y = desired_y + dy * step;
+					if (x < 0 || y < 0 || x + HINT_SIZE > scr_w ||
+					    y + HINT_SIZE > scr_h)
+						continue;
+					int free = 1;
+					for (size_t j = 0; j < i; j++)
+						if (hints[j].visible && rects_overlap(x, y, hints[j].x, hints[j].y))
+							free = 0;
+					if (free) {
+						h->x = x;
+						h->y = y;
+						h->visible = 1;
+						break;
+					}
+				}
+			}
+		}
+		if (!h->visible)
+			logf_("hiding overlapping hint target=%d,%d", h->target_x, h->target_y);
+	}
+}
+
+static void rounded_rectangle(cairo_t *cr, double x, double y,
+			      double w, double h, double radius)
+{
+	cairo_new_sub_path(cr);
+	cairo_arc(cr, x + w - radius, y + radius, radius, -M_PI / 2, 0);
+	cairo_arc(cr, x + w - radius, y + h - radius, radius, 0, M_PI / 2);
+	cairo_arc(cr, x + radius, y + h - radius, radius, M_PI / 2, M_PI);
+	cairo_arc(cr, x + radius, y + radius, radius, M_PI, 3 * M_PI / 2);
+	cairo_close_path(cr);
+}
+
+static void paint_hints(struct hint *hs, size_t n)
+{
+	cairo_surface_flush(hint_csfc);
+	cairo_t *cr = cairo_create(hint_csfc);
 	cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
 	cairo_set_source_rgba(cr, 0, 0, 0, 0);
 	cairo_paint(cr);
 
-	double br, bg, bb, fr, fg, fb;
+	double br, bg, bb, fr, fg, fb, or_, og, ob;
 	hex_to_rgb(BG, &br, &bg, &bb);
 	hex_to_rgb(FG, &fr, &fg, &fb);
-
+	hex_to_rgb(BORDER, &or_, &og, &ob);
 	cairo_select_font_face(cr, FONT, CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-	cairo_set_font_size(cr, HINT_SIZE * 0.45);
+	cairo_set_font_size(cr, HINT_SIZE * 0.46);
 
 	for (size_t i = 0; i < n; i++) {
-		/* label badge */
-		cairo_set_source_rgba(cr, br, bg, bb, 0.95);
-		cairo_rectangle(cr, hints[i].x, hints[i].y, HINT_SIZE, HINT_SIZE);
+		if (!hint_visible(&hs[i]))
+			continue;
+		rounded_rectangle(cr, hs[i].x + 2, hs[i].y + 2,
+				  HINT_SIZE, HINT_SIZE, 5);
+		cairo_set_source_rgba(cr, 0, 0, 0, 0.35);
 		cairo_fill(cr);
+		rounded_rectangle(cr, hs[i].x, hs[i].y, HINT_SIZE, HINT_SIZE, 5);
+		cairo_set_source_rgba(cr, br, bg, bb, 0.97);
+		cairo_fill_preserve(cr);
+		cairo_set_line_width(cr, 1.0);
+		cairo_set_source_rgba(cr, or_, og, ob, 0.95);
+		cairo_stroke(cr);
 
-		/* letter, centered in the badge */
 		cairo_text_extents_t ext;
-		cairo_text_extents(cr, hints[i].label, &ext);
+		cairo_text_extents(cr, hs[i].label, &ext);
 		cairo_set_source_rgba(cr, fr, fg, fb, 1.0);
-		cairo_move_to(cr,
-			      hints[i].x + (HINT_SIZE - ext.width) / 2 - ext.x_bearing,
-			      hints[i].y + (HINT_SIZE - ext.height) / 2 - ext.y_bearing);
-		cairo_show_text(cr, hints[i].label);
+		cairo_move_to(cr, hs[i].x + (HINT_SIZE - ext.width) / 2 - ext.x_bearing,
+			      hs[i].y + (HINT_SIZE - ext.height) / 2 - ext.y_bearing);
+		cairo_show_text(cr, hs[i].label);
 	}
 	cairo_destroy(cr);
+	cairo_surface_flush(hint_csfc);
+}
 
-	/* layer surface: full screen overlay, WITH exclusive keyboard grab */
+static void redraw_hints(void)
+{
+	if (!hint_surface || !hint_csfc)
+		return;
+	paint_hints(hints, nr_hints);
+	wl_surface_damage_buffer(hint_surface, 0, 0, scr_w, scr_h);
+	wl_surface_attach(hint_surface, hint_buffer, 0, 0);
+	wl_surface_commit(hint_surface);
+	wl_display_flush(dpy);
+	logf_("redraw: prefix='%.*s'", (int)type_len, type_buf);
+}
+
+static void draw_hints(struct hint *hs, size_t n)
+{
+	(void)hs; (void)n;
+	shm_pool_buffer(scr_w, scr_h, &hint_csfc, &hint_buffer);
+
 	hint_surface = wl_compositor_create_surface(compositor);
-
-	/*
-	 * This surface is for drawing and keyboard input only. An empty input
-	 * region lets virtual-pointer fallback clicks pass through to the app
-	 * underneath; without it, Okular's pointer clicks land on this overlay.
-	 */
+	/* Drawing + keyboard only; pointer fallback clicks pass through. */
 	struct wl_region *input_region = wl_compositor_create_region(compositor);
 	wl_surface_set_input_region(hint_surface, input_region);
 	wl_region_destroy(input_region);
@@ -342,24 +429,18 @@ static void draw_hints(struct hint *hints, size_t n)
 							   wl_output,
 							   ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
 							   "hintbox");
-	zwlr_layer_surface_v1_set_size(hint_layer, 0, 0); /* 0,0 = full output */
+	zwlr_layer_surface_v1_set_size(hint_layer, 0, 0);
 	zwlr_layer_surface_v1_set_anchor(hint_layer,
-					 ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
-					 ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
-					 ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
-					 ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+						 ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
+						 ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+						 ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+						 ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
 	zwlr_layer_surface_v1_set_exclusive_zone(hint_layer, -1);
 	zwlr_layer_surface_v1_set_keyboard_interactivity(
 		hint_layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
 	zwlr_layer_surface_v1_add_listener(hint_layer, &layer_surface_listener, NULL);
-	wl_surface_commit(hint_surface); /* empty commit: triggers the configure */
+	wl_surface_commit(hint_surface);
 
-	/*
-	 * Block until the compositor configures the surface, then ack (done in
-	 * the listener) and attach the buffer. Attaching before configure is a
-	 * protocol error ("layerSurface was not configured, but a buffer was
-	 * attached").
-	 */
 	hint_configured = 0;
 	while (!hint_configured) {
 		wl_display_flush(dpy);
@@ -367,10 +448,10 @@ static void draw_hints(struct hint *hints, size_t n)
 			die("dispatch failed waiting for configure");
 		check_display();
 	}
+	paint_hints(hints, nr_hints);
 	wl_surface_attach(hint_surface, hint_buffer, 0, 0);
 	wl_surface_commit(hint_surface);
 }
-
 /*
  * Which window is focused? The hintbox-focused-pids helper (hyprctl clients
  * -j parsed properly) prints two lines: "<pid>\t<class>" for the focused
@@ -476,6 +557,7 @@ static void add_hint(AtspiAccessible *acc, int badge_x, int badge_y,
 	h->y = badge_y;
 	h->target_x = target_x;
 	h->target_y = target_y;
+	h->visible = 0;
 	h->label[0] = 0;
 }
 
@@ -590,8 +672,6 @@ static void assign_labels(void)
 
 /* ---------------- keyboard grab + input ---------------- */
 
-static char type_buf[4];                     /* accumulated hint keys */
-static size_t type_len = 0;
 static int got_keyboard_grab = 0;
 
 static void kbd_keymap(void *data, struct wl_keyboard *k, uint32_t format, int32_t fd, uint32_t size)
@@ -636,6 +716,13 @@ static void kbd_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t
 		running = 0;
 		return;
 	}
+	if (sym == XKB_KEY_BackSpace) {
+		if (type_len > 0) {
+			type_buf[--type_len] = 0;
+			redraw_hints(); /* bring back the newly matching badges */
+		}
+		return;
+	}
 
 	char key[8];
 	if (xkb_keysym_to_utf8(sym, key, sizeof key) <= 0)
@@ -643,19 +730,21 @@ static void kbd_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t
 	if (key[0] < 'a' || key[0] > 'z')
 		return;
 
-	/* prefix filtering: only keys that could start/continue a hint */
+	/* Ignore impossible prefixes, like Vimium does. */
 	if (type_len == 0) {
 		gboolean starts = FALSE;
 		for (size_t i = 0; i < nr_hints; i++)
-			if (hints[i].label[0] == key[0])
+			if (hints[i].visible && hints[i].label[0] == key[0])
 				starts = TRUE;
 		if (!starts)
 			return;
 	}
 
-	if (type_len < 2)
+	if (type_len < 2) {
 		type_buf[type_len++] = key[0];
-	type_buf[type_len] = 0;
+		type_buf[type_len] = 0;
+		redraw_hints(); /* hides every non-matching badge immediately */
+	}
 }
 
 static void kbd_modifiers(void *data, struct wl_keyboard *k, uint32_t serial,
@@ -879,6 +968,7 @@ int main(void)
 		walk(desktop, 0);
 	}
 	assign_labels();
+	place_hints();
 
 	logf_("%zu hints collected", nr_hints);
 
