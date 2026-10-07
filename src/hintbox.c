@@ -43,6 +43,8 @@
 #include <cairo/cairo.h>
 #include <glib.h>
 #include <atspi/atspi.h>
+#include <sys/ioctl.h>
+#include <linux/input.h>
 
 #include "layer-shell.h"
 #include "virtual-pointer.h"
@@ -71,7 +73,7 @@ static struct zwlr_virtual_pointer_manager_v1 *vptr_mgr;
 static struct zwlr_virtual_pointer_v1 *vptr;
 static struct zxdg_output_manager_v1 *xdg_output_mgr;
 static struct zxdg_output_v1 *xdg_output;
-static struct wl_keyboard *kbd;
+/* evdev replaces wl_keyboard — no wayland keyboard object needed */
 
 static int32_t scr_w = 0, scr_h = 0;         /* logical size */
 static int32_t out_x = 0, out_y = 0;         /* logical position */
@@ -86,9 +88,7 @@ static int hint_configured = 0;
 static char type_buf[4];
 static size_t type_len = 0;
 
-static struct xkb_context *xkb_ctx;
-static struct xkb_keymap *xkb_map;
-static struct xkb_state *xkb_state;
+static int kbd_fd = -1;
 
 static int running = 1;
 static int exit_code = 0;
@@ -482,8 +482,13 @@ static void draw_hints(struct hint *hs, size_t n)
 						 ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
 						 ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
 	zwlr_layer_surface_v1_set_exclusive_zone(hint_layer, -1);
+	/*
+	 * No keyboard interactivity at all — the overlay is draw-only.
+	 * Keys come from the grabbed /dev/input device instead, so open
+	 * popups and menus keep their focus and never dismiss.
+	 */
 	zwlr_layer_surface_v1_set_keyboard_interactivity(
-		hint_layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_ON_DEMAND);
+		hint_layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
 	zwlr_layer_surface_v1_add_listener(hint_layer, &layer_surface_listener, NULL);
 	wl_surface_commit(hint_surface);
 
@@ -730,102 +735,99 @@ static void assign_labels(void)
 
 /* ---------------- keyboard grab + input ---------------- */
 
-static int got_keyboard_grab = 0;
+/* evdev replaces the wl_keyboard grab flag — keys come from /dev/input */
 
-static void kbd_keymap(void *data, struct wl_keyboard *k, uint32_t format, int32_t fd, uint32_t size)
+/* ---------------- evdev keyboard input ---------------- */
+
+/*
+ * Read keys directly from the kernel input device with EVIOCGRAB, so the
+ * overlay surface doesn't need keyboard focus and the app's menus stay open.
+ */
+static int find_keyboard(void)
 {
-	(void)data; (void)k; (void)format;
-	char *map_str = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
-	if (map_str == MAP_FAILED)
-		die("keymap mmap failed");
-
-	xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-	xkb_map = xkb_keymap_new_from_string(xkb_ctx, map_str,
-					     XKB_KEYMAP_FORMAT_TEXT_V1,
-					     XKB_KEYMAP_COMPILE_NO_FLAGS);
-	xkb_state = xkb_state_new(xkb_map);
-	munmap(map_str, size);
-	close(fd);
+	for (int n = 0; n < 32; n++) {
+		char path[64];
+		snprintf(path, sizeof path, "/dev/input/event%d", n);
+		int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC); /* EVIOCGRAB needs write */
+		if (fd < 0)
+			continue;
+		unsigned long bits[4] = {0};
+		int rc = ioctl(fd, EVIOCGBIT(EV_KEY, sizeof bits), bits);
+		if (rc > 0) {
+			/* keyboard if it reports KEY_A through KEY_Z */
+			int ka = !!(bits[KEY_A / 64] & (1UL << (KEY_A % 64)));
+			int kz = !!(bits[KEY_Z / 64] & (1UL << (KEY_Z % 64)));
+			if (ka && kz) {
+				/*
+				 * Try to grab the device exclusively. The real
+				 * keyboard is often already grabbed by keyd —
+				 * its virtual keyboard (event20+) is usually free
+				 * and forwards every key event the same way.
+				 */
+				if (ioctl(fd, EVIOCGRAB, 1) == 0) {
+					char name[128] = {0};
+					ioctl(fd, EVIOCGNAME(sizeof name), name);
+					logf_("grabbed keyboard: %s (%s)", name[0]?name:"?", path);
+					return fd;
+				}
+				logf_("kbd %s: EVIOCGRAB busy, trying next", path);
+			}
+		}
+		close(fd);
+	}
+	return -1;
 }
 
-static void kbd_enter(void *data, struct wl_keyboard *k, uint32_t serial,
-		      struct wl_surface *s, struct wl_array *keys)
+/* evdev code → ASCII for our hint letters. */
+static char evdev_to_char(int code)
 {
-	(void)data; (void)k; (void)serial; (void)s; (void)keys;
-	got_keyboard_grab = 1;
+	static const char map[] = {
+		[KEY_A]='a', [KEY_B]='b', [KEY_C]='c', [KEY_D]='d', [KEY_E]='e',
+		[KEY_F]='f', [KEY_G]='g', [KEY_H]='h', [KEY_I]='i', [KEY_J]='j',
+		[KEY_K]='k', [KEY_L]='l', [KEY_M]='m', [KEY_N]='n', [KEY_O]='o',
+		[KEY_P]='p', [KEY_Q]='q', [KEY_R]='r', [KEY_S]='s', [KEY_T]='t',
+		[KEY_U]='u', [KEY_V]='v', [KEY_W]='w', [KEY_X]='x', [KEY_Y]='y',
+		[KEY_Z]='z',
+	};
+	if (code >= 0 && code < (int)(sizeof map / sizeof map[0]) && map[code])
+		return map[code];
+	return 0;
 }
 
-static void kbd_leave(void *data, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s)
+static void handle_key_event(struct input_event *ev)
 {
-	(void)data; (void)k; (void)serial; (void)s;
-	got_keyboard_grab = 0;
-}
-
-static void kbd_key(void *data, struct wl_keyboard *k, uint32_t serial, uint32_t time,
-		    uint32_t scancode, uint32_t state)
-{
-	(void)data; (void)k; (void)serial; (void)time;
-	if (state != WL_KEYBOARD_KEY_STATE_PRESSED || !xkb_state)
+	if (ev->type != EV_KEY || ev->value != 1) /* presses only */
 		return;
-
-	xkb_keysym_t sym = xkb_state_key_get_one_sym(xkb_state, scancode + 8);
-	logf_("key: sym=%d scancode=%u", (int)sym, scancode);
-	if (sym == XKB_KEY_Escape) {
+	if (ev->code == KEY_ESC) {
 		running = 0;
 		return;
 	}
-	if (sym == XKB_KEY_BackSpace) {
+	if (ev->code == KEY_BACKSPACE) {
 		if (type_len > 0) {
 			type_buf[--type_len] = 0;
-			redraw_hints(); /* bring back the newly matching badges */
+			redraw_hints();
 		}
 		return;
 	}
-
-	char key[8];
-	if (xkb_keysym_to_utf8(sym, key, sizeof key) <= 0)
+	char c = evdev_to_char(ev->code);
+	if (!c)
 		return;
-	if (key[0] < 'a' || key[0] > 'z')
-		return;
+	logf_("key: '%c' evcode=%d", c, ev->code);
 
-	/* Ignore impossible prefixes, like Vimium does. */
 	if (type_len == 0) {
 		gboolean starts = FALSE;
 		for (size_t i = 0; i < nr_hints; i++)
-			if (hints[i].visible && hints[i].label[0] == key[0])
+			if (hints[i].visible && hints[i].label[0] == c)
 				starts = TRUE;
 		if (!starts)
 			return;
 	}
-
 	if (type_len < 2) {
-		type_buf[type_len++] = key[0];
+		type_buf[type_len++] = c;
 		type_buf[type_len] = 0;
-		redraw_hints(); /* hides every non-matching badge immediately */
+		redraw_hints();
 	}
 }
-
-static void kbd_modifiers(void *data, struct wl_keyboard *k, uint32_t serial,
-			  uint32_t dep, uint32_t lat, uint32_t lck, uint32_t grp)
-{
-	(void)data; (void)k; (void)serial; (void)dep; (void)lat; (void)lck;
-	if (xkb_state)
-		xkb_state_update_mask(xkb_state, dep, lat, lck, 0, 0, grp);
-}
-
-static void kbd_repeat(void *data, struct wl_keyboard *k, int32_t rate, int32_t delay)
-{
-	(void)data; (void)k; (void)rate; (void)delay;
-}
-
-static const struct wl_keyboard_listener kbd_listener = {
-	.keymap = kbd_keymap,
-	.enter = kbd_enter,
-	.leave = kbd_leave,
-	.key = kbd_key,
-	.modifiers = kbd_modifiers,
-	.repeat_info = kbd_repeat,
-};
 
 /* ---------------- pointer warp + click ---------------- */
 
@@ -902,6 +904,12 @@ static void match_and_act(void)
 
 static void cleanup(void)
 {
+	/* release the evdev grab so the app's keyboard works again */
+	if (kbd_fd >= 0) {
+		ioctl(kbd_fd, EVIOCGRAB, 0);
+		close(kbd_fd);
+		kbd_fd = -1;
+	}
 	for (size_t i = 0; i < nr_hints; i++)
 		if (hints[i].acc)
 			g_object_unref(hints[i].acc);
@@ -949,10 +957,18 @@ int main(void)
 	/* virtual pointer */
 	vptr = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(vptr_mgr, seat);
 
-	/* keyboard events */
-	kbd = wl_seat_get_keyboard(seat);
-	if (kbd)
-		wl_keyboard_add_listener(kbd, &kbd_listener, NULL);
+	/* output geometry */
+	if (wl_output) {
+		xdg_output = zxdg_output_manager_v1_get_xdg_output(xdg_output_mgr, wl_output);
+		zxdg_output_v1_add_listener(xdg_output, &xdg_output_listener, NULL);
+	} else {
+		die("no output found");
+	}
+
+	/* Round 2: receive geometry only (keymap is unused now) */
+	dispatch_roundtrip();
+	if (!got_geometry)
+		die("did not receive output geometry");
 
 	/* output geometry */
 	if (wl_output) {
@@ -962,12 +978,10 @@ int main(void)
 		die("no output found");
 	}
 
-	/* Round 2: receive geometry + keymap */
+	/* Round 2: receive geometry only (keymap is unused now) */
 	dispatch_roundtrip();
 	if (!got_geometry)
 		die("did not receive output geometry");
-	if (!xkb_state)
-		die("did not receive keymap");
 
 	/*
 	 * Only hint the app that currently owns the focused window, so the
@@ -1039,39 +1053,41 @@ int main(void)
 
 	draw_hints(hints, nr_hints);
 	wl_display_flush(dpy);
-	logf_("overlay drawn (%dx%d at %d,%d), waiting for keyboard grab", scr_w, scr_h, out_x, out_y);
+	logf_("overlay drawn (%dx%d at %d,%d), evdev keyboard active", scr_w, scr_h, out_x, out_y);
 
-	/* wait for the keyboard grab, then process keys */
-	int grab_tries = 0;
-	while (!got_keyboard_grab && grab_tries < 50) {
-		wl_display_flush(dpy);
-		struct pollfd pfd = { .fd = wl_display_get_fd(dpy), .events = POLLIN };
-		if (poll(&pfd, 1, 100) > 0) {
-			check_display();
-			wl_display_dispatch(dpy);
-		}
-		grab_tries++;
-	}
-	logf_("keyboard grab: %s after %d tries", got_keyboard_grab ? "acquired" : "TIMEOUT", grab_tries);
+	/*
+	 * Keyboard: evdev gives us every press without a focused surface.
+	 * EVIOCGRAB on the real device is set up lazily here so the menu can
+	 * close cleanly before we steal its keyboard.
+	 */
+	/* find_keyboard() already EVIOCGRABs the device it returns. */
+	kbd_fd = find_keyboard();
+	if (kbd_fd < 0)
+		die("cannot open a keyboard device for evdev grab");
 
 	/* process events until a hint completes or Esc */
+	struct pollfd pfds[2] = {
+		{ .fd = wl_display_get_fd(dpy), .events = POLLIN },
+		{ .fd = kbd_fd,                   .events = POLLIN },
+	};
 	while (running) {
 		check_display();
 		if (!running) break;
-
-		if (got_keyboard_grab) {
-			match_and_act();
-			if (!running) break;
-		}
+		match_and_act();
+		if (!running) break;
 
 		wl_display_flush(dpy);
-		struct pollfd pfd = { .fd = wl_display_get_fd(dpy), .events = POLLIN };
-		int r = poll(&pfd, 1, 200);
+		int r = poll(pfds, 2, 200);
 		if (r < 0) {
 			if (errno == EINTR) continue;
 			die("poll failed");
 		}
-		if (r > 0) {
+		if (pfds[1].revents & POLLIN) {
+			struct input_event ev;
+			while (read(kbd_fd, &ev, sizeof ev) == sizeof ev)
+				handle_key_event(&ev);
+		}
+		if (pfds[0].revents & POLLIN) {
 			check_display();
 			wl_display_dispatch(dpy);
 		}
