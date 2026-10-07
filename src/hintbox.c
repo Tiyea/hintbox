@@ -49,12 +49,14 @@
 #include "xdg-output.h"
 
 #define MAX_HINTS 256
-#define HINT_SIZE 32
-#define HINT_GAP 4
+#define HINT_W 26
+#define HINT_H 18
+#define HINT_GAP 2
+#define HINT_INSET 2
 #define FONT "sans-serif"
-#define BG "#ffd76a"
-#define FG "#202124"
-#define BORDER "#a86f00"
+#define BG "#1f2430"       /* dark pill */
+#define FG "#f3f4f6"       /* near-white text */
+#define BORDER "#60a5fa"   /* modern blue accent */
 
 /* ---------------- globals ---------------- */
 
@@ -291,6 +293,7 @@ struct hint {
 	AtspiAccessible *acc;                    /* owning element, or NULL */
 	int x, y;                                /* badge position, surface-local */
 	int target_x, target_y;                  /* click position, output-local */
+	int elem_x, elem_y, elem_w, elem_h;      /* element rectangle, output-local */
 	int visible;
 	char label[3];
 };
@@ -304,46 +307,81 @@ static int hint_visible(const struct hint *h)
 		!strncmp(h->label, type_buf, type_len));
 }
 
-static int rects_overlap(int ax, int ay, int bx, int by)
+static int rects_overlap(int ax, int ay, int aw, int ah,
+			 int bx, int by, int bw, int bh)
 {
-	return ax < bx + HINT_SIZE + HINT_GAP &&
-	       ax + HINT_SIZE + HINT_GAP > bx &&
-	       ay < by + HINT_SIZE + HINT_GAP &&
-	       ay + HINT_SIZE + HINT_GAP > by;
+	return ax < bx + bw + HINT_GAP &&
+	       ax + aw + HINT_GAP > bx &&
+	       ay < by + bh + HINT_GAP &&
+	       ay + ah + HINT_GAP > by;
 }
 
-/* Put each badge near its real target, without ever overlapping another badge. */
+/* Badge size: shrink to fit inside the element if it's smaller than the badge. */
+static void badge_size(const struct hint *h, int *w, int *hh)
+{
+	*w = HINT_W;
+	*hh = HINT_H;
+	if (*w > h->elem_w - 2 * HINT_INSET) *w = h->elem_w - 2 * HINT_INSET;
+	if (*hh > h->elem_h - 2 * HINT_INSET) *hh = h->elem_h - 2 * HINT_INSET;
+	if (*w < 10) *w = 10;
+	if (*hh < 10) *hh = 10;
+}
+
+/* Preferred badge anchor spots inside the element, in priority order. */
+static const int ANCHORS[][2] = {
+	{0,0},  /* top-left */
+	{1,0},  /* top-right */
+	{0,1},  /* bottom-left */
+	{1,1},  /* bottom-right */
+};
+
+/*
+ * Put each badge INSIDE its element's bounds (with a small inset) so it
+ * visibly belongs to the button it activates. If overlapping other badges
+ * inside a shared parent region, slide to the next corner. Never move the
+ * badge outside the element for overlap avoidance.
+ */
 static void place_hints(void)
 {
-	const int step = HINT_SIZE + HINT_GAP;
 	for (size_t i = 0; i < nr_hints; i++) {
 		struct hint *h = &hints[i];
 		h->visible = 0;
-		int desired_x = h->target_x - HINT_SIZE / 2;
-		int desired_y = h->target_y - HINT_SIZE / 2;
+		int bw, bh;
+		badge_size(h, &bw, &bh);
 
-		/* Search an expanding square around the target. */
-		for (int radius = 0; radius <= 12 && !h->visible; radius++) {
-			for (int dy = -radius; dy <= radius && !h->visible; dy++) {
-				for (int dx = -radius; dx <= radius; dx++) {
-					if (radius > 0 && abs(dx) != radius && abs(dy) != radius)
-						continue;
-					int x = desired_x + dx * step;
-					int y = desired_y + dy * step;
-					if (x < 0 || y < 0 || x + HINT_SIZE > scr_w ||
-					    y + HINT_SIZE > scr_h)
-						continue;
-					int free = 1;
-					for (size_t j = 0; j < i; j++)
-						if (hints[j].visible && rects_overlap(x, y, hints[j].x, hints[j].y))
-							free = 0;
-					if (free) {
-						h->x = x;
-						h->y = y;
-						h->visible = 1;
-						break;
-					}
-				}
+		for (size_t a = 0; a < sizeof ANCHORS / sizeof ANCHORS[0] && !h->visible; a++) {
+			int x, y;
+			switch (ANCHORS[a][0]) {
+			case 0: x = h->elem_x + HINT_INSET; break;
+			case 1: x = h->elem_x + h->elem_w - bw - HINT_INSET; break;
+			default: x = h->elem_x + HINT_INSET; break;
+			}
+			switch (ANCHORS[a][1]) {
+			case 0: y = h->elem_y + HINT_INSET; break;
+			case 1: y = h->elem_y + h->elem_h - bh - HINT_INSET; break;
+			default: y = h->elem_y + HINT_INSET; break;
+			}
+
+			/* keep badge fully on-screen */
+			if (x < 0) x = 0;
+			if (y < 0) y = 0;
+			if (x + bw > scr_w) x = scr_w - bw;
+			if (y + bh > scr_h) y = scr_h - bh;
+
+			int free = 1;
+			for (size_t j = 0; j < i; j++) {
+				if (!hints[j].visible) continue;
+				int pw, ph;
+				badge_size(&hints[j], &pw, &ph);
+				if (rects_overlap(x, y, bw, bh,
+						  hints[j].x, hints[j].y, pw, ph))
+					free = 0;
+			}
+			if (free) {
+				h->x = x;
+				h->y = y;
+				h->visible = 1;
+				break;
 			}
 		}
 		if (!h->visible)
@@ -374,28 +412,35 @@ static void paint_hints(struct hint *hs, size_t n)
 	hex_to_rgb(BG, &br, &bg, &bb);
 	hex_to_rgb(FG, &fr, &fg, &fb);
 	hex_to_rgb(BORDER, &or_, &og, &ob);
-	cairo_select_font_face(cr, FONT, CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
-	cairo_set_font_size(cr, HINT_SIZE * 0.46);
 
 	for (size_t i = 0; i < n; i++) {
 		if (!hint_visible(&hs[i]))
 			continue;
-		rounded_rectangle(cr, hs[i].x + 2, hs[i].y + 2,
-				  HINT_SIZE, HINT_SIZE, 5);
-		cairo_set_source_rgba(cr, 0, 0, 0, 0.35);
+
+		int bw, bh;
+		badge_size(&hs[i], &bw, &bh);
+
+		/* shadow */
+		rounded_rectangle(cr, hs[i].x + 1, hs[i].y + 1, bw, bh, 4);
+		cairo_set_source_rgba(cr, 0, 0, 0, 0.4);
 		cairo_fill(cr);
-		rounded_rectangle(cr, hs[i].x, hs[i].y, HINT_SIZE, HINT_SIZE, 5);
-		cairo_set_source_rgba(cr, br, bg, bb, 0.97);
+
+		/* badge */
+		rounded_rectangle(cr, hs[i].x, hs[i].y, bw, bh, 4);
+		cairo_set_source_rgba(cr, br, bg, bb, 0.92);
 		cairo_fill_preserve(cr);
 		cairo_set_line_width(cr, 1.0);
-		cairo_set_source_rgba(cr, or_, og, ob, 0.95);
+		cairo_set_source_rgba(cr, or_, og, ob, 0.9);
 		cairo_stroke(cr);
 
+		/* label — scale font to fit inside the badge */
+		cairo_select_font_face(cr, FONT, CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+		cairo_set_font_size(cr, bh * 0.52);
 		cairo_text_extents_t ext;
 		cairo_text_extents(cr, hs[i].label, &ext);
 		cairo_set_source_rgba(cr, fr, fg, fb, 1.0);
-		cairo_move_to(cr, hs[i].x + (HINT_SIZE - ext.width) / 2 - ext.x_bearing,
-			      hs[i].y + (HINT_SIZE - ext.height) / 2 - ext.y_bearing);
+		cairo_move_to(cr, hs[i].x + (bw - ext.width) / 2 - ext.x_bearing,
+			      hs[i].y + (bh - ext.height) / 2 - ext.y_bearing);
 		cairo_show_text(cr, hs[i].label);
 	}
 	cairo_destroy(cr);
@@ -545,18 +590,21 @@ static int is_clickable_role(AtspiRole role)
 	}
 }
 
-/* no room for another hint? stop the walk */
-static void add_hint(AtspiAccessible *acc, int badge_x, int badge_y,
-		       int target_x, int target_y)
+static void add_hint(AtspiAccessible *acc, int elem_x, int elem_y,
+		       int elem_w, int elem_h, int target_x, int target_y)
 {
 	if (nr_hints >= MAX_HINTS)
 		return;
 	struct hint *h = &hints[nr_hints++];
 	h->acc = g_object_ref(acc);
-	h->x = badge_x;
-	h->y = badge_y;
+	h->x = elem_x;
+	h->y = elem_y;
 	h->target_x = target_x;
 	h->target_y = target_y;
+	h->elem_x = elem_x;
+	h->elem_y = elem_y;
+	h->elem_w = elem_w;
+	h->elem_h = elem_h;
 	h->visible = 0;
 	h->label[0] = 0;
 }
@@ -617,17 +665,14 @@ static void walk(AtspiAccessible *node, int depth)
 			AtspiRect *r = atspi_component_get_extents(
 				comp, ATSPI_COORD_TYPE_SCREEN, &err);
 			if (!err && r && rect_visible(r)) {
-				/* Both coordinates are local to this output; warp_and_click
-				 * adds the output origin when sending the virtual pointer event. */
-				int target_x = r->x - out_x + r->width / 2;
-				int target_y = r->y - out_y + r->height / 2;
-				int badge_x = r->x - out_x;
-				int badge_y = r->y - out_y;
-				if (badge_x + HINT_SIZE > scr_w) badge_x = scr_w - HINT_SIZE;
-				if (badge_y + HINT_SIZE > scr_h) badge_y = scr_h - HINT_SIZE;
-				if (badge_x < 0) badge_x = 0;
-				if (badge_y < 0) badge_y = 0;
-				add_hint(node, badge_x, badge_y, target_x, target_y);
+				/* Both coordinate systems are output-local. */
+				int ex = r->x - out_x;
+				int ey = r->y - out_y;
+				int ew = r->width;
+				int eh = r->height;
+				int tx = ex + ew / 2;
+				int ty = ey + eh / 2;
+				add_hint(node, ex, ey, ew, eh, tx, ty);
 			}
 			if (err)
 				g_error_free(err);
