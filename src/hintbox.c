@@ -505,11 +505,8 @@ static void draw_hints(struct hint *hs, size_t n)
 }
 /*
  * Which window is focused? The hintbox-focused-pids helper (hyprctl clients
- * -j parsed properly) prints two lines: "<pid>\t<class>" for the focused
- * window and the previous one in focus history. The previous one matters
- * because launching hintbox from a terminal leaves the terminal focused,
- * and the honest answer for a terminal is "no hints" — but the app the
- * user was just working in is what they meant. pid 0 when unknown.
+ * -j parsed properly) prints "<pid>\t<class>\t<x>\t<y>\t<w>\t<h>" for the
+ * focused window. pid 0 when unknown.
  *
  * The class is kept too: Chromium registers its AT-SPI app with a child
  * process's pid (the zygote), so pid matching alone rejects the focused
@@ -518,12 +515,14 @@ static void draw_hints(struct hint *hs, size_t n)
  */
 static pid_t focus_pid = 0;
 static char focus_class[128];
-static int win_x = 0, win_y = 0;   /* focused window position (from Hyprland) */
+static int win_x = 0, win_y = 0;         /* focused window position (from Hyprland) */
+static int win_w = 0, win_h = 0;         /* focused window size (from Hyprland) */
 
-static void get_focused_window(int previous)
+static void get_focused_window(void)
 {
 	focus_pid = 0;
 	focus_class[0] = 0;
+	win_x = win_y = win_w = win_h = 0;
 
 	FILE *p = popen("/home/tiyea/.local/bin/hintbox-focused-pids 2>/dev/null", "r");
 	if (!p)
@@ -533,29 +532,26 @@ static void get_focused_window(int previous)
 	pclose(p);
 	buf[n] = 0;
 
+	/* format: pid \t class \t x \t y \t w \t h */
+	char *fields[6] = {0};
 	char *line = buf;
-	if (previous) {
-		line = strchr(buf, '\n');
-		if (!line)
-			return;
-		line++;
+	for (int i = 0; i < 6; i++) {
+		fields[i] = line;
+		char *t = strchr(line, i < 5 ? '\t' : '\n');
+		if (!t) {
+			if (i < 5)
+				return;
+			break;
+		}
+		*t = 0;
+		line = t + 1;
 	}
-	/* format: pid \t class \t x \t y */
-	char *t1 = strchr(line, '\t');
-	if (!t1) return;
-	*t1 = 0;
-	focus_pid = (pid_t)atoi(line);
-	char *t2 = strchr(t1 + 1, '\t');
-	if (!t2) { snprintf(focus_class, sizeof focus_class, "%s", t1 + 1); return; }
-	*t2 = 0;
-	snprintf(focus_class, sizeof focus_class, "%s", t1 + 1);
-	char *t3 = strchr(t2 + 1, '\t');
-	if (!t3) { win_x = atoi(t2 + 1); win_y = 0; return; }
-	*t3 = 0;
-	win_x = atoi(t2 + 1);
-	win_y = atoi(t3 + 1);
-	char *nl = strchr(focus_class, '\n');
-	if (nl) *nl = 0;
+	focus_pid = (pid_t)atoi(fields[0]);
+	snprintf(focus_class, sizeof focus_class, "%s", fields[1] ? fields[1] : "");
+	win_x = atoi(fields[2]);
+	win_y = atoi(fields[3]);
+	win_w = atoi(fields[4]);
+	win_h = atoi(fields[5]);
 }
 
 /* case-insensitive substring match: "brave-browser" matches "Brave" */
@@ -688,9 +684,30 @@ static void walk(AtspiAccessible *node, int depth)
 				int ey = win_y + r->y - out_y;
 				int ew = r->width;
 				int eh = r->height;
-				int tx = ex + ew / 2;
-				int ty = ey + eh / 2;
-				add_hint(node, ex, ey, ew, eh, tx, ty);
+
+				/*
+				 * AT-SPI's SHOWING state ignores workspaces and
+				 * occlusion, so it can claim an element on a
+				 * hidden workspace is visible. Clip everything
+				 * to the focused window's rect: a hint that
+				 * lands outside it belongs to another window
+				 * (or another workspace's copy of this app) and
+				 * must be dropped.
+				 */
+				if (win_w > 0 && win_h > 0) {
+					int wx0 = win_x - out_x, wy0 = win_y - out_y;
+					if (ex < wx0 || ey < wy0 ||
+					    ex + ew > wx0 + win_w ||
+					    ey + eh > wy0 + win_h) {
+						g_boxed_free(ATSPI_TYPE_RECT, r);
+						g_error_free(err);
+						err = NULL;
+						goto descend;
+					}
+				}
+
+				add_hint(node, ex, ey, ew, eh,
+					 ex + ew / 2, ey + eh / 2);
 			}
 			if (err)
 				g_error_free(err);
@@ -699,6 +716,7 @@ static void walk(AtspiAccessible *node, int depth)
 		}
 	}
 
+descend:;
 	gint n = atspi_accessible_get_child_count(node, &err);
 	if (err) {
 		g_error_free(err);
@@ -986,16 +1004,15 @@ int main(void)
 	/*
 	 * Only hint the app that currently owns the focused window, so the
 	 * keybind is usable from any context (no hints over other apps).
-	 * Terminal-focused (launched from a terminal) falls back to the
-	 * previous window in focus history — the app the user was just
-	 * working in. When that app exposes no tree either, 0 hints is the
-	 * honest answer — hintbox exits with the message below.
+	 * Terminal-focused is the honest case: terminals expose no a11y tree,
+	 * so 0 hints is the correct answer — hintbox exits with the message
+	 * below. No fallback to the previous window: the user asked for the
+	 * app they're focusing on, not the one they just left.
 	 */
-	get_focused_window(0);
-	if (!focus_pid)
-		get_focused_window(1);
-	logf_("focused pid=%d class='%s' (focus filter %s)",
-	      focus_pid, focus_class, focus_pid ? "active" : "INACTIVE - hinting everything");
+	get_focused_window();
+	logf_("focused pid=%d class='%s' window=%d,%d %dx%d (focus filter %s)",
+	      focus_pid, focus_class, win_x, win_y, win_w, win_h,
+	      focus_pid ? "active" : "INACTIVE - hinting everything");
 
 	/*
 	 * AT-SPI trees populate lazily: an app that just opened (or was just
@@ -1009,33 +1026,19 @@ int main(void)
 
 	walk(desktop, 0);
 	logf_("walk #1 done: %zu hints", nr_hints);
-	if (nr_hints == 0 && focus_pid) {
-		/* focused app has no tree? try the previous window's app once */
-		pid_t cur = focus_pid;
-		char cur_class[128];
-		snprintf(cur_class, sizeof cur_class, "%s", focus_class);
-		get_focused_window(1);
-		if (focus_pid && focus_pid != cur) {
-			logf_("focused app has no tree: falling back to previous window pid=%d class='%s'",
-			      focus_pid, focus_class);
-			walk(desktop, 0);
-			logf_("walk #2 (fallback): %zu hints", nr_hints);
-			/* keep the fallback's focus for the poll loop */
-		} else {
-			focus_pid = cur;
-			snprintf(focus_class, sizeof focus_class, "%s", cur_class);
-		}
-	}
 	pid_t known_focus = focus_pid;
 	char known_class[128];
 	snprintf(known_class, sizeof known_class, "%s", focus_class);
+	int known_x = win_x, known_y = win_y, known_w = win_w, known_h = win_h;
 	for (int tries = 0; nr_hints == 0 && tries < 15; tries++) {
 		usleep(100 * 1000);
-		get_focused_window(0); /* focus may land late */
+		get_focused_window(); /* focus may land late */
 		if (!focus_pid) {
 			/* hyprctl hiccup: keep the last known focus, never unfilter */
 			focus_pid = known_focus;
 			snprintf(focus_class, sizeof focus_class, "%s", known_class);
+			win_x = known_x; win_y = known_y;
+			win_w = known_w; win_h = known_h;
 		}
 		walk(desktop, 0);
 	}
