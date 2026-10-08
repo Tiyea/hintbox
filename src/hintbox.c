@@ -988,19 +988,6 @@ int main(void)
 	if (!got_geometry)
 		die("did not receive output geometry");
 
-	/* output geometry */
-	if (wl_output) {
-		xdg_output = zxdg_output_manager_v1_get_xdg_output(xdg_output_mgr, wl_output);
-		zxdg_output_v1_add_listener(xdg_output, &xdg_output_listener, NULL);
-	} else {
-		die("no output found");
-	}
-
-	/* Round 2: receive geometry only (keymap is unused now) */
-	dispatch_roundtrip();
-	if (!got_geometry)
-		die("did not receive output geometry");
-
 	/*
 	 * Only hint the app that currently owns the focused window, so the
 	 * keybind is usable from any context (no hints over other apps).
