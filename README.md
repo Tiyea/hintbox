@@ -76,6 +76,8 @@ hl.bind("SUPER + ALT + Z", hl.dsp.exec_cmd("hintbox"), {description = "Hints: le
 protocols/          upstream wlr-protocols XMLs (layer-shell, virtual-pointer)
 src/*.h, *-proto.c  wayland-scanner generated protocol code
 src/hintbox.c       everything else
+hintbox-focused-pids  helper: prints focused window pid/class/geometry (hyprctl);
+                      looked up next to the binary, or on $PATH
 ```
 
 ## Limitations (v1)

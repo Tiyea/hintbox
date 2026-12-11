@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""Print focused/previous window pid, class, position, and size."""
+import json, subprocess
+
+cs = json.loads(subprocess.run(["hyprctl", "clients", "-j"],
+                               capture_output=True, text=True).stdout or "[]")
+m = [c for c in cs if c.get("mapped")]
+m.sort(key=lambda c: c.get("focusHistoryID", 99))
+cur = next((c for c in m if c.get("focusHistoryID") == 0), None)
+prev = next((c for c in m if c.get("focusHistoryID") == 1), None)
+fmt = lambda c: (f'{c["pid"]}\t{c["class"]}\t{c["at"][0]}\t{c["at"][1]}'
+                 f'\t{c["size"][0]}\t{c["size"][1]}') if c else "0\t-\t0\t0\t0\t0"
+print(fmt(cur))
+print(fmt(prev))

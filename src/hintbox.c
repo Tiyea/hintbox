@@ -42,6 +42,7 @@
 #include <xkbcommon/xkbcommon.h>
 #include <cairo/cairo.h>
 #include <glib.h>
+#include <gio/gio.h>
 #include <atspi/atspi.h>
 #include <sys/ioctl.h>
 #include <linux/input.h>
@@ -518,13 +519,36 @@ static char focus_class[128];
 static int win_x = 0, win_y = 0;         /* focused window position (from Hyprland) */
 static int win_w = 0, win_h = 0;         /* focused window size (from Hyprland) */
 
+/*
+ * Locate the focused-window helper next to our own binary, so the project is
+ * self-contained and shippable. Falls back to $PATH resolution (popen runs
+ * through a shell) if no sibling helper exists.
+ */
+static const char *focused_helper_path(void)
+{
+	static char path[4096];
+	ssize_t n = readlink("/proc/self/exe", path, sizeof path - 1);
+	if (n > 0) {
+		path[n] = 0;
+		char *slash = strrchr(path, '/');
+		if (slash) {
+			strcpy(slash + 1, "hintbox-focused-pids");
+			if (access(path, X_OK) == 0)
+				return path;
+		}
+	}
+	return "hintbox-focused-pids";
+}
+
 static void get_focused_window(void)
 {
 	focus_pid = 0;
 	focus_class[0] = 0;
 	win_x = win_y = win_w = win_h = 0;
 
-	FILE *p = popen("/home/tiyea/.local/bin/hintbox-focused-pids 2>/dev/null", "r");
+	char cmd[4200];
+	snprintf(cmd, sizeof cmd, "%s 2>/dev/null", focused_helper_path());
+	FILE *p = popen(cmd, "r");
 	if (!p)
 		return;
 	char buf[256];
@@ -944,12 +968,57 @@ static void cleanup(void)
 	atspi_exit();
 }
 
+/*
+ * Hyprland ships no accessibility daemon, so nothing flips the AT-SPI master
+ * switch org.a11y.Status.IsEnabled (on GNOME, gsd-a11y-settings sets it from
+ * the toolkit-accessibility gsetting). While it is false, every app's bridge
+ * registers only an empty stub root (ChildCount 0) and exposes no widget
+ * tree, so hintbox collects 0 hints on every app. Turn the switch on
+ * ourselves before walking — this is what Orca and accerciser do.
+ */
+static void enable_a11y(void)
+{
+	GError *err = NULL;
+	GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &err);
+	if (!bus) {
+		logf_("cannot open session bus to enable a11y: %s",
+		      err ? err->message : "unknown");
+		if (err)
+			g_error_free(err);
+		return;
+	}
+
+	const char *props[] = { "IsEnabled", "ScreenReaderEnabled" };
+	for (size_t i = 0; i < sizeof props / sizeof props[0]; i++) {
+		GVariant *r = g_dbus_connection_call_sync(bus,
+			"org.a11y.Bus", "/org/a11y/bus",
+			"org.freedesktop.DBus.Properties", "Set",
+			g_variant_new("(ssv)", "org.a11y.Status", props[i],
+				      g_variant_new_boolean(TRUE)),
+			NULL, G_DBUS_CALL_FLAGS_NONE, 1000, NULL, &err);
+		if (r) {
+			g_variant_unref(r);
+			logf_("enabled org.a11y.Status.%s", props[i]);
+		} else {
+			/* ScreenReaderEnabled may be absent on some stacks */
+			logf_("set org.a11y.Status.%s failed: %s", props[i],
+			      err ? err->message : "unknown");
+			if (err) {
+				g_error_free(err);
+				err = NULL;
+			}
+		}
+	}
+	g_object_unref(bus);
+}
+
 /* ---------------- main ---------------- */
 
 int main(void)
 {
 	/* AT-SPI needs a GLib main loop context for its D-Bus traffic */
 	atspi_init();
+	enable_a11y();
 	a11y_loop = g_main_loop_new(NULL, FALSE);
 
 	dpy = wl_display_connect(NULL);
