@@ -44,7 +44,7 @@ by Git.
 To build and install both executables under `~/.local/bin`, run:
 
 ```sh
-./install.sh
+bash ./install.sh
 ```
 
 Set `PREFIX` to choose another installation prefix; for example,
