@@ -22,7 +22,9 @@ SOFTWARE.
 
 ---
 
-The files under protocols/ are from the freedesktop.org wlr-protocols and
-wayland-protocols projects and carry their own upstream licenses/copyright
-(MIT for wlr-layer-shell; MIT for wlr-virtual-pointer; MIT-style for
-xdg-output and xdg-shell). They are redistributed unmodified.
+The XML files under protocols/ are from the upstream wlr-protocols and
+wayland-protocols projects. Each file retains its own copyright and license
+notice: wlr-layer-shell-unstable-v1.xml contains Drew DeVault's permissive
+license terms, while wlr-virtual-pointer-unstable-v1.xml,
+xdg-output-unstable-v1.xml, and xdg-shell.xml contain MIT license terms. These
+notices also apply to generated protocol code derived from those XML files.

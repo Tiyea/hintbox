@@ -1,92 +1,71 @@
-# hintbox — Vimium-style letter hints over any Wayland desktop
+# hintbox — accessible-control hints for Wayland
 
-Press a keybind → letter hints overlay the screen → type the two letters of
-your target → the pointer warps there and clicks. Esc cancels.
+Press a keybind to show letter badges over accessible controls in the focused
+window. Type a badge's two letters to activate that control. hintbox uses the
+application's AT-SPI accessibility action when available, with a virtual
+pointer click as a fallback. Esc cancels.
 
-A minimal, single-binary, daemon-free pointer-hint tool for Hyprland (and
-other layer-shell compositors).
-
-## Why
-
-Existing tools (warpd) break on Hyprland 0.56: hint mode spins at 100% CPU
-and never renders. The root causes, found by reading warpd's Wayland backend:
-
-1. **Missing frame event.** The `zwlr_virtual_pointer` protocol buffers
-   motion events until a `frame` event is sent. warpd's pointer-discovery
-   loop sends `motion` without `frame`, so Hyprland (correctly, per spec)
-   never processes the motion → no `pointer_enter` → warpd spins forever.
-2. **No protocol-error handling.** After a Wayland protocol error the display
-   fd stays readable but every dispatch fails instantly. warpd's dispatch
-   loops never check `wl_display_get_error()`, so any protocol failure
-   becomes a 100% CPU spin instead of a clean exit.
-
-hintbox is a clean-room implementation that gets both right from the start:
-
-- every virtual-pointer `motion`/`button` is paired with a `frame`
-- every dispatch checks the display error and exits cleanly instead of spinning
+hintbox is a small native Wayland client for Hyprland. It uses the accessibility
+tree exposed by applications, so it can target buttons, links, tabs, and other
+controls that implement AT-SPI. It does not inspect arbitrary pixels or expose
+elements that an application does not make accessible.
 
 ## Requirements
 
-- A layer-shell compositor (Hyprland, Sway, river, …)
-- `zwlr_virtual_pointer_manager_v1` (Hyprland ships it; ydotoold uses it too)
-- wayland, libxkbcommon, cairo
+- Hyprland, with `hyprctl` available for focused-window information
+- Wayland compositor protocols: layer shell, virtual pointer, and xdg-output
+- `wayland-client`, `wayland-scanner`, `libxkbcommon`, and Cairo development files
+- AT-SPI, GLib, and GIO development files (`atspi-2`, `glib-2.0`, `gio-2.0` pkg-config modules)
+- A running session D-Bus and application accessibility bridges that expose controls
+
+On Hyprland, hintbox enables the AT-SPI bus accessibility switches when it
+starts. Applications still need to expose an accessibility tree; support and
+available actions vary by application.
 
 ## Build
+
+Install the development packages above, then run:
 
 ```sh
 make
 ```
 
+The Makefile generates Wayland protocol client files from the XML files in
+`protocols/`. The generated files and compiled `hintbox` executable are ignored
+by Git.
+
 ## Usage
 
-Run it (bind this in your compositor config):
-
-```sh
-hintbox
-```
-
-Hyprland keybind example (`~/.config/hypr/custom/keybinds.lua`):
+Run `hintbox`, or bind it in your Hyprland config. For example, with the Lua
+configuration helpers used by this setup:
 
 ```lua
-hl.bind("SUPER + ALT + Z", hl.dsp.exec_cmd("hintbox"), {description = "Hints: letter hints over screen"})
+hl.bind("SUPER + ALT + Z", hl.dsp.exec_cmd("hintbox"), {description = "Hints: accessible controls"})
 ```
 
-- Type the **two letters** shown on the hint covering your target → the
-  pointer warps there and left-clicks.
-- **Esc** cancels.
-- Wrong first letter? Keep typing — a no-match resets the buffer.
+Type the two letters on a badge to activate its control. If its AT-SPI action
+is unavailable or fails, hintbox moves the virtual pointer to the control and
+clicks. Press Esc to cancel. A control that is not exposed through AT-SPI will
+not receive a badge.
 
-## How it works (single file, ~400 lines)
+`hintbox-focused-pids` is a helper used to find the focused Hyprland window.
+Keep it next to the executable or put it on `PATH`; it uses `hyprctl`.
 
-1. Binds `zwlr_layer_shell_v1`, `zwlr_virtual_pointer_manager_v1`, `wl_seat`,
-   `wl_shm`, `xdg_output` from the registry.
-2. Reads logical output geometry from `xdg_output`.
-3. Renders a grid of two-letter hint badges (cairo → wl_shm buffer →
-   fullscreen overlay layer surface).
-4. Grabs the keyboard with an invisible 1×1 overlay surface with
-   `keyboard_interactivity = exclusive`.
-5. On a matching two-letter sequence: warps the virtual pointer to the
-   hint's center (motion **with frame**), waits ~50 ms for the compositor to
-   land it, then sends a down/up click pair (each with frame).
-6. Esc or click exits; surfaces torn down; clean exit on any protocol error.
+## Limitations
 
-## Layout
-
-```
-protocols/          upstream wlr-protocols XMLs (layer-shell, virtual-pointer)
-src/*.h, *-proto.c  wayland-scanner generated protocol code
-src/hintbox.c       everything else
-hintbox-focused-pids  helper: prints focused window pid/class/geometry (hyprctl);
-                      looked up next to the binary, or on $PATH
-```
-
-## Limitations (v1)
-
-- First output only (single-monitor; multi-monitor is straightforward to add)
-- Spatial hints (screen grid), not element-anchored — nothing on Wayland
-  exposes other apps' widget trees
-- Left click only; two-pass narrowing (like warpd's `--hint2`) not yet
+- Uses the first output only; multi-monitor support is not implemented.
+- Finds accessible controls, not arbitrary visual targets. Applications with
+  incomplete accessibility support may expose few or no hints.
+- At most 256 controls are collected in one run.
+- Pointer fallback performs a left click.
 
 ## License
 
-MIT
+The hintbox source code and helper script are licensed under the MIT License;
+see [LICENSE](LICENSE).
+
+The XML files in `protocols/` are redistributed with their upstream copyright
+notices and license terms intact. `wlr-layer-shell-unstable-v1.xml` contains
+Drew DeVault's permissive license terms. The other three protocol XML files
+contain MIT license terms. Those notices are included in each XML file and
+apply to those protocol files (and generated protocol code derived from them).
