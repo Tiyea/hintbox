@@ -682,13 +682,21 @@ static void walk(AtspiAccessible *node, int depth)
 	 * renderer children also carry different pids than the registered
 	 * app, so per-node pid checks break too.
 	 */
-	if (focus_pid) {
+	if (focus_pid && role == ATSPI_ROLE_APPLICATION) {
 		guint app_pid = atspi_accessible_get_process_id(node, NULL);
-		if (role == ATSPI_ROLE_APPLICATION && app_pid &&
-		    app_pid != (guint)focus_pid) {
-			if (!name_matches(atspi_accessible_get_name(node, NULL)))
-				return; /* non-focused app: skip its whole tree */
+		gchar *app_name = atspi_accessible_get_name(node, NULL);
+		gboolean focused_pid_match = app_pid &&
+			app_pid == (guint)focus_pid;
+		gboolean focused_name_match = name_matches(app_name);
+		if (!focused_pid_match && !focused_name_match) {
+			if (!app_pid)
+				logf_("skipping AT-SPI app '%s' with unknown pid (focused app '%s' pid=%d)",
+				      app_name ? app_name : "<unnamed>", focus_class,
+				      focus_pid);
+			g_free(app_name);
+			return; /* unknown or non-focused app: skip its whole tree */
 		}
+		g_free(app_name);
 	}
 
 	if (is_clickable_role(role) && showing &&
@@ -724,8 +732,7 @@ static void walk(AtspiAccessible *node, int depth)
 					    ex + ew > wx0 + win_w ||
 					    ey + eh > wy0 + win_h) {
 						g_boxed_free(ATSPI_TYPE_RECT, r);
-						g_error_free(err);
-						err = NULL;
+						g_clear_error(&err);
 						goto descend;
 					}
 				}
@@ -909,24 +916,36 @@ static void match_and_act(void)
 		return; /* need both letters */
 
 	for (size_t i = 0; i < nr_hints; i++) {
-		if (hints[i].acc) {
+		if (hints[i].acc &&
+		    strcmp(type_buf, hints[i].label) == 0) {
 			GError *err = NULL;
 			AtspiAction *act = ATSPI_ACTION(hints[i].acc);
 			gint nactions = atspi_action_get_n_actions(act, &err);
-			if (!err && act && nactions > 0 &&
-			    strcmp(type_buf, hints[i].label) == 0) {
-				/* invoke the accessible action directly — no pointer, no warp */
-				atspi_action_do_action(act, 0, &err);
-				if (!err) {
-					logf_("matched %s: AT-SPI action invoked", type_buf);
+			if (!err && nactions > 0) {
+				gchar *target_name = atspi_accessible_get_name(
+					hints[i].acc, NULL);
+				gchar *action_name = atspi_action_get_name(act, 0, NULL);
+				/* Invoke the accessible action directly when it succeeds. */
+				gboolean invoked = atspi_action_do_action(act, 0, &err);
+				if (invoked && !err) {
+					logf_("matched %s: AT-SPI action '%s' invoked on '%s'",
+					      type_buf,
+					      action_name ? action_name : "<unnamed>",
+					      target_name ? target_name : "<unnamed>");
+					g_free(action_name);
+					g_free(target_name);
 					running = 0;
 					return;
 				}
-				logf_("matched %s: AT-SPI action failed; falling back to pointer click", type_buf);
-				g_error_free(err);
+				logf_("matched %s: AT-SPI action '%s' on '%s' was not invoked; falling back to pointer click",
+				      type_buf,
+				      action_name ? action_name : "<unnamed>",
+				      target_name ? target_name : "<unnamed>");
+				g_free(action_name);
+				g_free(target_name);
 			}
 			if (err)
-				g_error_free(err);
+				g_clear_error(&err);
 		}
 		if (strcmp(hints[i].label, type_buf) == 0) {
 			/* fallback: pass-through overlay, then warp + click the target center */
