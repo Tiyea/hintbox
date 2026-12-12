@@ -1,0 +1,27 @@
+pkgbase = hintbox
+	pkgdesc = Accessible-control hints for Wayland and Hyprland
+	pkgver = 0.1.0.r0.g3d7d92c
+	pkgrel = 1
+	url = https://github.com/Tiyea/hintbox
+	arch = x86_64
+	license = MIT
+	license = custom
+	makedepends = gcc
+	makedepends = make
+	makedepends = pkgconf
+	makedepends = wayland
+	makedepends = at-spi2-core
+	makedepends = glib2
+	makedepends = cairo
+	makedepends = libxkbcommon
+	depends = at-spi2-core
+	depends = cairo
+	depends = glib2
+	depends = hyprland
+	depends = libxkbcommon
+	depends = python
+	depends = wayland
+	source = hintbox-0.1.0.r0.g3d7d92c.tar.gz::https://github.com/Tiyea/hintbox/archive/3d7d92c652eec03548a5b663f363958d95683d1f.tar.gz
+	sha256sums = bc2c95299b3ac16e82406d2d2ab1cb4ba83d0ac54ebdbea86722fece55403785
+
+pkgname = hintbox
