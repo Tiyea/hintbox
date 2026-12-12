@@ -14,13 +14,20 @@ elements that an application does not make accessible.
 
 - Hyprland, with `hyprctl` available for focused-window information
 - Wayland compositor protocols: layer shell, virtual pointer, and xdg-output
-- `wayland-client`, `wayland-scanner`, `libxkbcommon`, and Cairo development files
+- `make`, a C compiler, `pkg-config`, `wayland-scanner`, and Python 3
+- `wayland-client`, `libxkbcommon`, and Cairo development files
 - AT-SPI, GLib, and GIO development files (`atspi-2`, `glib-2.0`, `gio-2.0` pkg-config modules)
 - A running session D-Bus and application accessibility bridges that expose controls
 
 On Hyprland, hintbox enables the AT-SPI bus accessibility switches when it
 starts. Applications still need to expose an accessibility tree; support and
 available actions vary by application.
+
+The build uses standard Linux Wayland and AT-SPI libraries and should be
+portable to other Linux distributions that provide the listed dependencies. It
+has only been tested on Arch Linux. Runtime integration currently targets
+Hyprland: hintbox uses `hyprctl` to identify the focused window and requires a
+compositor that provides the layer-shell and virtual-pointer protocols.
 
 ## Build
 
@@ -33,6 +40,18 @@ make
 The Makefile generates Wayland protocol client files from the XML files in
 `protocols/`. The generated files and compiled `hintbox` executable are ignored
 by Git.
+
+To build and install both executables under `~/.local/bin`, run:
+
+```sh
+./install.sh
+```
+
+Set `PREFIX` to choose another installation prefix; for example,
+`sudo env PREFIX=/usr/local ./install.sh` installs under `/usr/local/bin`. The
+script checks for the required tools and development libraries, builds the
+program, and installs `hintbox` beside `hintbox-focused-pids`. It does not
+install system packages.
 
 ## Usage
 
