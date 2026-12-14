@@ -117,7 +117,7 @@ for other keyboard combinations.
 | Shift + movement | Fine movement, useful for small targets |
 | Space or Enter | Left click |
 | Comma / period | Middle / right click |
-| Page Up / Page Down (or Y / E) | Scroll up / down |
+| Page Up / Page Down (or physical Y / E) | Tap for one wheel notch up / down; hold for smooth scrolling; release to stop |
 | V | Hold left button for drag; V again to drop (for terminal text, use your normal copy command afterward) |
 | Esc | Exit and release any held button |
 
@@ -126,6 +126,8 @@ no accessibility tree. `--hint-move` picks a two-letter hint, moves the pointer
 there without clicking, then uses the same keys. Keyboard bindings use physical
 positions so arrows still work on layouts without Latin letters. Tabs, apps,
 or hint labels do not receive movement keys while pointer mode is active.
+Held scrolling uses small continuous scroll distances, not repeated mouse
+wheel clicks or keyboard auto-repeat. Holding both directions pauses scrolling.
 
 Hintbox uses your existing session access to the keyboard device. It never
 needs to run as root. On Hyprland the pointer modes require the compositor's
@@ -155,7 +157,8 @@ Run `make check` for offline C state-machine and window-selection tests
 Run `make` for a native build. For a live smoke test, use a throwaway window
 or page: verify hints are still focused-window only; use a wrong second letter
 and Backspace; check a working app menu and a canvas/terminal lacking hints;
-verify both clicks and scrolling; start a drag and press Escape; open two
+verify clicks, a single scroll notch on tap and smooth scrolling only while
+held; start a drag and press Escape; open two
 modes at once; and confirm the keyboard returns after locking. On more than
 one output, verify the existing first-output-only hint limitation separately
 from the free pointer. Check both English and Persian keyboard layouts.

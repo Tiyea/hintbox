@@ -919,7 +919,7 @@ static void send_button(void *data, unsigned button, bool pressed)
 	zwlr_virtual_pointer_v1_frame(vptr);
 }
 
-static void send_scroll(void *data, int steps)
+static void send_scroll_step(void *data, int steps)
 {
 	(void)data;
 	zwlr_virtual_pointer_v1_axis_discrete(vptr, (uint32_t)monotonic_ms(),
@@ -929,11 +929,32 @@ static void send_scroll(void *data, int steps)
 	zwlr_virtual_pointer_v1_frame(vptr);
 }
 
+static void send_scroll_delta(void *data, double dy)
+{
+	(void)data;
+	zwlr_virtual_pointer_v1_axis(vptr, (uint32_t)monotonic_ms(),
+				    WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(dy));
+	/* Hyprland initializes the event in axis(); set the source after it. */
+	zwlr_virtual_pointer_v1_axis_source(vptr, WL_POINTER_AXIS_SOURCE_CONTINUOUS);
+	zwlr_virtual_pointer_v1_frame(vptr);
+}
+
+static void send_scroll_stop(void *data)
+{
+	(void)data;
+	zwlr_virtual_pointer_v1_axis_stop(vptr, (uint32_t)monotonic_ms(),
+					 WL_POINTER_AXIS_VERTICAL_SCROLL);
+	zwlr_virtual_pointer_v1_axis_source(vptr, WL_POINTER_AXIS_SOURCE_CONTINUOUS);
+	zwlr_virtual_pointer_v1_frame(vptr);
+}
+
 static void start_pointer_mode(void)
 {
 	mode = POINTER;
 	pointer_begin(&pointer, (struct pointer_sink){
-		.motion = send_motion, .button = send_button, .scroll = send_scroll
+		.motion = send_motion, .button = send_button,
+		.scroll_step = send_scroll_step, .scroll_delta = send_scroll_delta,
+		.scroll_stop = send_scroll_stop
 	});
 }
 
@@ -1048,7 +1069,7 @@ static void handle_hint_key(const struct input_event *ev)
 
 static void cleanup(void)
 {
-	/* Release simulated buttons before dropping the pointer or keyboard. */
+	/* End simulated drags and scrolling before dropping the pointer or keyboard. */
 	if (mode == POINTER && pointer.out.button)
 		pointer_release(&pointer);
 	if (kbd_fd >= 0) {
@@ -1132,7 +1153,8 @@ static void usage(FILE *stream)
 	      "  --hint-move  Select a hint to move there (no click), then steer.\n"
 	      "  --pointer    Steer the pointer without hints.\n"
 	      "  Arrows/HJKL move, Shift fine, Space/Enter left-click,\n"
-	      "  comma middle-click, period right-click, PgUp/PgDn or Y/E scroll,\n"
+	      "  comma middle-click, period right-click, PgUp/PgDn or Y/E: tap to\n"
+	      "  scroll one notch, hold for smooth scrolling, release to stop.\n"
 	      "  V toggles drag, Esc exits; idle timeout 60 seconds.\n", stream);
 }
 
@@ -1193,21 +1215,24 @@ static void run_keys(void)
 		{ .fd = kbd_fd, .events = POLLIN },
 	};
 	uint64_t last_input = monotonic_ms();
+	bool flush_blocked = false;
 	while (running && !stop_requested) {
 		uint64_t now = monotonic_ms();
 		if (now - last_input >= 60000)
 			break;
-		if (mode == POINTER)
+		/* Don't queue timer frames behind a stalled Wayland socket. */
+		if (mode == POINTER && !flush_blocked)
 			pointer_tick(&pointer, now);
 		pfds[0].events = POLLIN;
-		if (wl_display_flush(dpy) < 0) {
+		flush_blocked = wl_display_flush(dpy) < 0;
+		if (flush_blocked) {
 			if (errno != EAGAIN) {
 				exit_code = 1;
 				break;
 			}
 			pfds[0].events |= POLLOUT;
 		}
-		const int timeout = mode == POINTER && pointer_moving(&pointer) ? 16 : 200;
+		const int timeout = mode == POINTER && pointer_needs_tick(&pointer) ? 16 : 200;
 		if (poll(pfds, 2, timeout) < 0) {
 			if (errno == EINTR)
 				continue;

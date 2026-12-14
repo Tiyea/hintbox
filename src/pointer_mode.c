@@ -2,12 +2,28 @@
 #include "pointer_mode.h"
 #include <string.h>
 
+enum { SCROLL_HOLD_MS = 180, SCROLL_FRAME_MS = 16, SCROLL_MAX_FRAME_MS = 32 };
+
 static void direction(const struct pointer_mode *m, int *x, int *y)
 {
 	*x = (m->held[KEY_RIGHT] || m->held[KEY_L]) -
 	     (m->held[KEY_LEFT] || m->held[KEY_H]);
 	*y = (m->held[KEY_DOWN] || m->held[KEY_J]) -
 	     (m->held[KEY_UP] || m->held[KEY_K]);
+}
+
+static int scroll_direction(const struct pointer_mode *m)
+{
+	return (m->held[KEY_PAGEDOWN] || m->held[KEY_E]) -
+	       (m->held[KEY_PAGEUP] || m->held[KEY_Y]);
+}
+
+static void stop_scroll(struct pointer_mode *m)
+{
+	if (m->scroll_active) {
+		m->scroll_active = false;
+		m->out.scroll_stop(m->out.data);
+	}
 }
 
 static bool fine(const struct pointer_mode *m)
@@ -36,8 +52,14 @@ bool pointer_moving(const struct pointer_mode *m)
 	return x || y;
 }
 
+bool pointer_needs_tick(const struct pointer_mode *m)
+{
+	return !m->cancelled && (pointer_moving(m) || scroll_direction(m));
+}
+
 void pointer_release(struct pointer_mode *m)
 {
+	stop_scroll(m);
 	if (m->dragging) {
 		m->out.button(m->out.data, BTN_LEFT, false);
 		m->dragging = false;
@@ -60,6 +82,7 @@ void pointer_key(struct pointer_mode *m, unsigned key, int value, uint64_t now)
 	    m->held[key] == (value == 1))
 		return; /* Ignore the OS key-repeat events, including click keys. */
 
+	const int old_scroll = scroll_direction(m);
 	int old_x, old_y, x, y;
 	direction(m, &old_x, &old_y);
 	m->held[key] = value == 1;
@@ -68,6 +91,14 @@ void pointer_key(struct pointer_mode *m, unsigned key, int value, uint64_t now)
 		m->hold_at = m->last_tick = now;
 		if (value == 1)
 			move(m, x, y, fine(m) ? 1 : 8);
+	}
+
+	const int scroll = scroll_direction(m);
+	if (scroll != old_scroll) {
+		stop_scroll(m);
+		m->scroll_hold_at = m->scroll_last_tick = now;
+		if (scroll && value == 1)
+			m->out.scroll_step(m->out.data, scroll);
 	}
 
 	if (value == 0)
@@ -79,10 +110,6 @@ void pointer_key(struct pointer_mode *m, unsigned key, int value, uint64_t now)
 	case KEY_SPACE: click(m, BTN_LEFT); break;
 	case KEY_COMMA: click(m, BTN_MIDDLE); break;
 	case KEY_DOT: click(m, BTN_RIGHT); break;
-	case KEY_PAGEUP:
-	case KEY_Y: m->out.scroll(m->out.data, -1); break;
-	case KEY_PAGEDOWN:
-	case KEY_E: m->out.scroll(m->out.data, 1); break;
 	case KEY_V:
 		m->dragging = !m->dragging;
 		m->out.button(m->out.data, BTN_LEFT, m->dragging);
@@ -90,11 +117,31 @@ void pointer_key(struct pointer_mode *m, unsigned key, int value, uint64_t now)
 	}
 }
 
+static void tick_scroll(struct pointer_mode *m, uint64_t now)
+{
+	const int scroll = scroll_direction(m);
+	if (!scroll || now < m->scroll_hold_at || now - m->scroll_hold_at < SCROLL_HOLD_MS ||
+	    now < m->scroll_last_tick || now - m->scroll_last_tick < SCROLL_FRAME_MS)
+		return;
+
+	/* Start with one frame of distance, not the entire initial hold delay.
+	 * Cap each frame after a stall; do not replay missed scroll frames. */
+	uint64_t elapsed = m->scroll_active ? now - m->scroll_last_tick : SCROLL_FRAME_MS;
+	if (elapsed > SCROLL_MAX_FRAME_MS)
+		elapsed = SCROLL_MAX_FRAME_MS;
+	m->scroll_last_tick = now;
+	m->scroll_active = true;
+	m->out.scroll_delta(m->out.data, scroll * 360.0 * elapsed / 1000.0);
+}
+
 void pointer_tick(struct pointer_mode *m, uint64_t now)
 {
+	if (m->cancelled)
+		return;
+	tick_scroll(m, now);
 	int x, y;
 	direction(m, &x, &y);
-	if (m->cancelled || (!x && !y) || now < m->hold_at ||
+	if ((!x && !y) || now < m->hold_at ||
 	    now - m->hold_at < 140 || now <= m->last_tick)
 		return;
 	const uint64_t elapsed = now - m->last_tick;
