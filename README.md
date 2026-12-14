@@ -53,33 +53,45 @@ script checks for the required tools and development libraries, builds the
 program, and installs `hintbox` beside `hintbox-focused-pids`. It does not
 install system packages.
 
-## Usage
+## Quick start
 
-Run `hintbox`, or bind it in your Hyprland config. For example, with the Lua
-configuration helpers used by this setup:
+Pick a mode; no shortcuts are installed automatically.
+
+| Example shortcut | Command | What it does |
+| --- | --- | --- |
+| Super+H | `hintbox` | Show two-letter badges in the focused app. Type a badge to activate its control. |
+| Super+Shift+H | `hintbox --pointer` | Steer the cursor from its current position; no accessibility tree needed. |
+| Super+Alt+H | `hintbox --hint-move` | Type a badge to move there **without clicking**, then steer or click yourself. |
+
+Super is the Meta/Windows key. Try the commands as your normal user. If
+`hintbox` is not found, use the installed executable’s full path. Keep
+`hintbox-focused-pids` beside it or on `PATH`.
+
+### Set up shortcuts in Hyprland (Lua)
+
+1. Open the Lua keybind file already loaded by Hyprland (usually
+   `~/.config/hypr/hyprland.lua` or a file it loads). Check `hyprctl binds`
+   first. Keep an existing Hintbox bind and only add the two new ones; if
+   these combinations are taken, pick unused ones.
+2. Paste the bindings below. The example uses `hintbox` on Hyprland’s
+   `PATH`. For a default local install, replace it with your full path,
+   such as `/home/YOUR_USER/.local/bin/hintbox`.
 
 ```lua
-hl.bind("SUPER + ALT + Z", hl.dsp.exec_cmd("hintbox"), {description = "Hints: accessible controls"})
+local hintbox = "hintbox"
+hl.bind("SUPER + H", hl.dsp.exec_cmd(hintbox), { description = "Hintbox: activate a hint" })
+hl.bind("SUPER + SHIFT + H", hl.dsp.exec_cmd(hintbox .. " --pointer"), { release = true, description = "Hintbox: keyboard pointer" })
+hl.bind("SUPER + ALT + H", hl.dsp.exec_cmd(hintbox .. " --hint-move"), { release = true, description = "Hintbox: move to a hint" })
 ```
 
-Type the two letters on a badge to activate its control. If its AT-SPI action
-is unavailable or fails, hintbox moves the virtual pointer to the control and
-clicks. Press Esc to cancel. A control that is not exposed through AT-SPI will
-not receive a badge.
+3. Run `hyprctl reload`, then `hyprctl configerrors`. In an app with
+   accessible buttons, try Super+H first. Try the pointer in a terminal
+   or text editor. Press Esc to exit without clicking.
 
-`hintbox-focused-pids` is a helper used to find the focused Hyprland window.
-Keep it next to the executable or put it on `PATH`; it uses `hyprctl`.
+See the [Hyprland bind reference](https://wiki.hypr.land/configuring/core/binds/)
+for other keyboard combinations.
 
-### Keyboard pointer (optional)
-
-The existing two-letter hint mode and its shortcut are unchanged. The new
-modes are separate commands; bind them if you want, using combinations not
-already listed in `hyprctl binds`. These are examples, not changes to your config:
-
-```lua
-hl.bind("SUPER + ALT + C", hl.dsp.exec_cmd("hintbox --pointer"), { release = true, description = "Keyboard pointer" })
-hl.bind("SUPER + ALT + V", hl.dsp.exec_cmd("hintbox --hint-move"), { release = true, description = "Hints: move then steer" })
-```
+### Pointer controls
 
 | Pointer-mode key | Action |
 | --- | --- |
@@ -88,7 +100,7 @@ hl.bind("SUPER + ALT + V", hl.dsp.exec_cmd("hintbox --hint-move"), { release = t
 | Space or Enter | Left click |
 | Comma / period | Middle / right click |
 | Page Up / Page Down (or Y / E) | Scroll up / down |
-| V | Hold left button for drag; V again to drop |
+| V | Hold left button for drag; V again to drop (for terminal text, use your normal copy command afterward) |
 | Esc | Exit and release any held button |
 
 `--pointer` starts from the current cursor and still works in apps that have
