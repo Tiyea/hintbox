@@ -1,14 +1,35 @@
 #!/usr/bin/env python3
-"""Print focused/previous window pid, class, position, and size."""
-import json, subprocess
+"""Print active Hyprland window PID, class, geometry, and unique address."""
+import json
+import re
+import subprocess
+import sys
 
-cs = json.loads(subprocess.run(["hyprctl", "clients", "-j"],
-                               capture_output=True, text=True).stdout or "[]")
-m = [c for c in cs if c.get("mapped")]
-m.sort(key=lambda c: c.get("focusHistoryID", 99))
-cur = next((c for c in m if c.get("focusHistoryID") == 0), None)
-prev = next((c for c in m if c.get("focusHistoryID") == 1), None)
-fmt = lambda c: (f'{c["pid"]}\t{c["class"]}\t{c["at"][0]}\t{c["at"][1]}'
-                 f'\t{c["size"][0]}\t{c["size"][1]}') if c else "0\t-\t0\t0\t0\t0"
-print(fmt(cur))
-print(fmt(prev))
+
+def main():
+    try:
+        result = subprocess.run(
+            ["hyprctl", "activewindow", "-j"],
+            capture_output=True, text=True, timeout=1.0, check=True,
+        )
+        window = json.loads(result.stdout)
+        if not isinstance(window, dict) or not window.get("mapped", True) or window.get("hidden"):
+            return 1
+        pid, address, name = (window[k] for k in ("pid", "address", "class"))
+        x, y = window["at"]
+        w, h = window["size"]
+        if (type(pid) is not int or pid <= 0 or
+                not isinstance(address, str) or not re.fullmatch(r"0x[0-9a-fA-F]+", address) or
+                not isinstance(name, str) or not name or len(name.encode()) > 127 or
+                any(c in name for c in "\t\r\n") or
+                any(type(n) is not int or not -(2 ** 31) <= n < 2 ** 31 for n in (x, y, w, h)) or
+                min(w, h) <= 0):
+            return 1
+        print(f"{pid}\t{name}\t{x}\t{y}\t{w}\t{h}\t{address}")
+        return 0
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

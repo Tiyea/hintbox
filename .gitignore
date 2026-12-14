@@ -11,3 +11,8 @@ src/xdg-output.h
 src/xdg-output-protocol.c
 src/xdg-shell.h
 src/xdg-shell-protocol.c
+
+# Native offline test executable
+/tests/pointer_input
+/src/lock-notify.h
+/src/lock-notify-protocol.c

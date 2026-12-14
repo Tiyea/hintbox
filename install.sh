@@ -50,10 +50,10 @@ for tool in make cc pkg-config wayland-scanner install python3; do
 	fi
 done
 
-if ! pkg-config --exists wayland-client xkbcommon cairo atspi-2 glib-2.0 gobject-2.0 gio-2.0; then
+if ! pkg-config --exists wayland-client cairo atspi-2 glib-2.0 gobject-2.0 gio-2.0; then
 	cat >&2 <<'EOF'
 install.sh: required development libraries were not found by pkg-config.
-Install the Wayland client, xkbcommon, Cairo, AT-SPI, GLib, and GIO development
+Install the Wayland client, Cairo, AT-SPI, GLib, and GIO development
 packages for your distribution, then run this script again.
 EOF
 	exit 1

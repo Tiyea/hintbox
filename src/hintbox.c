@@ -37,9 +37,11 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
+#include <glob.h>
+#include <signal.h>
+#include <sys/file.h>
 
 #include <wayland-client.h>
-#include <xkbcommon/xkbcommon.h>
 #include <cairo/cairo.h>
 #include <glib.h>
 #include <gio/gio.h>
@@ -50,6 +52,9 @@
 #include "layer-shell.h"
 #include "virtual-pointer.h"
 #include "xdg-output.h"
+#include "pointer_mode.h"
+#include "hint_selection.h"
+#include "lock-notify.h"
 
 #define MAX_HINTS 256
 #define HINT_W 26
@@ -79,7 +84,14 @@ static struct zxdg_output_v1 *xdg_output;
 static int32_t scr_w = 0, scr_h = 0;         /* logical size */
 static int32_t out_x = 0, out_y = 0;         /* logical position */
 static int got_geometry = 0;
-static int registry_roundtrip_done = 0;
+static uint32_t first_output_name;
+static unsigned output_count;
+static struct hyprland_lock_notifier_v1 *lock_notifier;
+static struct hyprland_lock_notification_v1 *lock_notification;
+static enum { HINT_CLICK, POINTER, HINT_MOVE } mode = HINT_CLICK;
+static struct pointer_mode pointer;
+static int lock_fd = -1;
+static volatile sig_atomic_t stop_requested;
 
 static struct wl_surface *hint_surface;
 static struct zwlr_layer_surface_v1 *hint_layer;
@@ -99,39 +111,52 @@ static GMainLoop *a11y_loop;
 
 /* ---------------- helpers ---------------- */
 
-/*
- * Always-on log: Hyprland discards a bind's stdout/stderr, so a launch from
- * the keybind is invisible otherwise. One line per interesting step.
- */
-static FILE *logfile;
-
+/* Debug logging is opt-in. Never retain typed keys or control text. */
 static void logf_(const char *fmt, ...)
 {
-	if (!logfile)
-		logfile = fopen("/tmp/hintbox.log", "a");
-	if (!logfile)
+	if (!getenv("HINTBOX_DEBUG"))
 		return;
-
-	/* timestamp so stale entries are obvious */
-	char ts[32];
-	struct timespec now;
-	clock_gettime(CLOCK_REALTIME, &now);
-	struct tm tm;
-	localtime_r(&now.tv_sec, &tm);
-	strftime(ts, sizeof ts, "%H:%M:%S", &tm);
-
 	va_list ap;
 	va_start(ap, fmt);
-	fprintf(logfile, "[%s.%03ld] hintbox: ", ts, now.tv_nsec / 1000000);
-	vfprintf(logfile, fmt, ap);
-	fprintf(logfile, "\n");
+	fputs("hintbox: ", stderr);
+	vfprintf(stderr, fmt, ap);
+	fputc('\n', stderr);
 	va_end(ap);
-	fflush(logfile);
+}
+
+static uint64_t monotonic_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+}
+
+static void request_stop(int sig)
+{
+	(void)sig;
+	stop_requested = 1;
+}
+
+static void die(const char *msg);
+
+static void setup_modal_session(void)
+{
+	const char *runtime = getenv("XDG_RUNTIME_DIR");
+	if (!runtime || runtime[0] != '/')
+		die("need a private XDG_RUNTIME_DIR");
+	g_autofree char *path = g_build_filename(runtime, "hintbox.lock", NULL);
+	lock_fd = open(path, O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_RDWR, 0600);
+	if (lock_fd < 0 || flock(lock_fd, LOCK_EX | LOCK_NB) < 0)
+		die("another Hintbox mode is active, or cannot open the session lock");
+	const struct sigaction action = { .sa_handler = request_stop };
+	if (sigaction(SIGTERM, &action, NULL) < 0 ||
+	    sigaction(SIGINT, &action, NULL) < 0 ||
+	    sigaction(SIGHUP, &action, NULL) < 0)
+		die("cannot set signal handlers");
 }
 
 static void die(const char *msg)
 {
-	logf_("%s", msg);
 	fprintf(stderr, "hintbox: %s\n", msg);
 	exit(1);
 }
@@ -160,37 +185,62 @@ static void dispatch_roundtrip(void)
 static void registry_global(void *data, struct wl_registry *reg, uint32_t name,
 			    const char *iface, uint32_t version)
 {
-	(void)data; (void)version;
-	if (!strcmp(iface, "wl_compositor")) {
-		compositor = wl_registry_bind(reg, name, &wl_compositor_interface, 4);
-	} else if (!strcmp(iface, "wl_shm")) {
+	(void)data;
+	if (!strcmp(iface, "hyprland_lock_notifier_v1")) {
+		lock_notifier = wl_registry_bind(reg, name, &hyprland_lock_notifier_v1_interface, 1);
+	} else if (!strcmp(iface, "wl_compositor") && mode != POINTER) {
+		compositor = wl_registry_bind(reg, name, &wl_compositor_interface, version < 4 ? version : 4);
+	} else if (!strcmp(iface, "wl_shm") && mode != POINTER) {
 		shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
 	} else if (!strcmp(iface, "wl_seat")) {
-		seat = wl_registry_bind(reg, name, &wl_seat_interface, 7);
-	} else if (!strcmp(iface, "wl_output") && !wl_output) {
-		/* v1: first output only */
-		wl_output = wl_registry_bind(reg, name, &wl_output_interface, 3);
-	} else if (!strcmp(iface, "zwlr_layer_shell_v1")) {
+		seat = wl_registry_bind(reg, name, &wl_seat_interface, version < 7 ? version : 7);
+	} else if (!strcmp(iface, "wl_output") && mode != POINTER) {
+		output_count++;
+		if (!wl_output) {
+			first_output_name = name;
+			wl_output = wl_registry_bind(reg, name, &wl_output_interface,
+						     version < 3 ? version : 3);
+		}
+	} else if (!strcmp(iface, "zwlr_layer_shell_v1") && mode != POINTER) {
 		layer_shell = wl_registry_bind(reg, name,
 					       &zwlr_layer_shell_v1_interface,
 					       version < 4 ? version : 4);
 	} else if (!strcmp(iface, "zwlr_virtual_pointer_manager_v1")) {
 		vptr_mgr = wl_registry_bind(reg, name,
-					    &zwlr_virtual_pointer_manager_v1_interface, 1);
-	} else if (!strcmp(iface, "zxdg_output_manager_v1")) {
+					    &zwlr_virtual_pointer_manager_v1_interface, version < 2 ? version : 2);
+	} else if (!strcmp(iface, "zxdg_output_manager_v1") && mode != POINTER) {
 		xdg_output_mgr = wl_registry_bind(reg, name,
-						  &zxdg_output_manager_v1_interface, 3);
+						  &zxdg_output_manager_v1_interface, version < 3 ? version : 3);
 	}
 }
 
 static void registry_global_remove(void *data, struct wl_registry *reg, uint32_t name)
 {
-	(void)data; (void)reg; (void)name;
+	(void)data; (void)reg;
+	if (first_output_name && name == first_output_name)
+		running = 0;
 }
 
 static const struct wl_registry_listener registry_listener = {
 	.global = registry_global,
 	.global_remove = registry_global_remove,
+};
+
+static void session_locked(void *data, struct hyprland_lock_notification_v1 *notify)
+{
+	(void)data; (void)notify;
+	running = 0;
+}
+
+static void session_unlocked(void *data, struct hyprland_lock_notification_v1 *notify)
+{
+	(void)data; (void)notify;
+	/* An old grab never resumes when unlocking. */
+}
+
+static const struct hyprland_lock_notification_v1_listener lock_listener = {
+	.locked = session_locked,
+	.unlocked = session_unlocked
 };
 
 /* ---------------- output geometry (xdg_output) ---------------- */
@@ -305,8 +355,7 @@ static size_t nr_hints = 0;
 
 static int hint_visible(const struct hint *h)
 {
-	return h->visible && (type_len == 0 ||
-		!strncmp(h->label, type_buf, type_len));
+	return hint_matches(h->visible, h->label, type_buf, type_len);
 }
 
 static int rects_overlap(int ax, int ay, int aw, int ah,
@@ -454,11 +503,10 @@ static void redraw_hints(void)
 	if (!hint_surface || !hint_csfc)
 		return;
 	paint_hints(hints, nr_hints);
-	wl_surface_damage_buffer(hint_surface, 0, 0, scr_w, scr_h);
+	wl_surface_damage(hint_surface, 0, 0, scr_w, scr_h);
 	wl_surface_attach(hint_surface, hint_buffer, 0, 0);
 	wl_surface_commit(hint_surface);
 	wl_display_flush(dpy);
-	logf_("redraw: prefix='%.*s'", (int)type_len, type_buf);
 }
 
 static void draw_hints(struct hint *hs, size_t n)
@@ -495,87 +543,73 @@ static void draw_hints(struct hint *hs, size_t n)
 
 	hint_configured = 0;
 	while (!hint_configured) {
+		struct pollfd fd = { .fd = wl_display_get_fd(dpy), .events = POLLIN };
 		wl_display_flush(dpy);
-		if (wl_display_dispatch(dpy) < 0)
-			die("dispatch failed waiting for configure");
+		if (!running || stop_requested || poll(&fd, 1, 1500) <= 0 ||
+		    wl_display_dispatch(dpy) < 0)
+			die("layer-shell did not configure the hint overlay");
 		check_display();
 	}
 	paint_hints(hints, nr_hints);
 	wl_surface_attach(hint_surface, hint_buffer, 0, 0);
 	wl_surface_commit(hint_surface);
 }
-/*
- * Which window is focused? The hintbox-focused-pids helper (hyprctl clients
- * -j parsed properly) prints "<pid>\t<class>\t<x>\t<y>\t<w>\t<h>" for the
- * focused window. pid 0 when unknown.
- *
- * The class is kept too: Chromium registers its AT-SPI app with a child
- * process's pid (the zygote), so pid matching alone rejects the focused
- * browser; the class name ("brave-browser" vs AT-SPI name "Brave") is the
- * reliable match.
- */
-static pid_t focus_pid = 0;
-static char focus_class[128];
-static int win_x = 0, win_y = 0;         /* focused window position (from Hyprland) */
-static int win_w = 0, win_h = 0;         /* focused window size (from Hyprland) */
+/* Hint mode alone talks to Hyprland and AT-SPI. The helper is an argv
+ * invocation, not a shell command; renamed build paths can contain spaces. */
+struct focused_window {
+	pid_t pid;
+	char name[128], address[48];
+	int x, y, w, h;
+};
 
-/*
- * Locate the focused-window helper next to our own binary, so the project is
- * self-contained and shippable. Falls back to $PATH resolution (popen runs
- * through a shell) if no sibling helper exists.
- */
-static const char *focused_helper_path(void)
+static pid_t focus_pid;
+static char focus_class[128], focus_address[48];
+static int win_x, win_y, win_w, win_h;
+
+static gchar *focused_helper_path(void)
 {
-	static char path[4096];
-	ssize_t n = readlink("/proc/self/exe", path, sizeof path - 1);
-	if (n > 0) {
-		path[n] = 0;
-		char *slash = strrchr(path, '/');
-		if (slash) {
-			strcpy(slash + 1, "hintbox-focused-pids");
-			if (access(path, X_OK) == 0)
-				return path;
-		}
+	g_autofree gchar *exe = g_file_read_link("/proc/self/exe", NULL);
+	if (exe) {
+		g_autofree gchar *dir = g_path_get_dirname(exe);
+		gchar *path = g_build_filename(dir, "hintbox-focused-pids", NULL);
+		if (g_file_test(path, G_FILE_TEST_IS_REGULAR))
+			return path;
+		g_free(path);
 	}
-	return "hintbox-focused-pids";
+	return g_strdup("hintbox-focused-pids");
 }
 
-static void get_focused_window(void)
+static bool query_focus(struct focused_window *f)
 {
-	focus_pid = 0;
-	focus_class[0] = 0;
-	win_x = win_y = win_w = win_h = 0;
-
-	char cmd[4200];
-	snprintf(cmd, sizeof cmd, "%s 2>/dev/null", focused_helper_path());
-	FILE *p = popen(cmd, "r");
-	if (!p)
-		return;
-	char buf[256];
-	size_t n = fread(buf, 1, sizeof buf - 1, p);
-	pclose(p);
-	buf[n] = 0;
-
-	/* format: pid \t class \t x \t y \t w \t h */
-	char *fields[6] = {0};
-	char *line = buf;
-	for (int i = 0; i < 6; i++) {
-		fields[i] = line;
-		char *t = strchr(line, i < 5 ? '\t' : '\n');
-		if (!t) {
-			if (i < 5)
-				return;
-			break;
-		}
-		*t = 0;
-		line = t + 1;
+	g_autofree gchar *helper = focused_helper_path();
+	g_autofree gchar *result = NULL;
+	gchar *argv[3] = { helper, NULL, NULL };
+	if (g_path_is_absolute(helper)) {
+		argv[0] = "python3";
+		argv[1] = helper;
 	}
-	focus_pid = (pid_t)atoi(fields[0]);
-	snprintf(focus_class, sizeof focus_class, "%s", fields[1] ? fields[1] : "");
-	win_x = atoi(fields[2]);
-	win_y = atoi(fields[3]);
-	win_w = atoi(fields[4]);
-	win_h = atoi(fields[5]);
+	gint status = 0;
+	int pid;
+	if (!g_spawn_sync(NULL, argv, NULL, G_SPAWN_SEARCH_PATH |
+			  G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, &result,
+			  NULL, &status, NULL) ||
+	    !g_spawn_check_wait_status(status, NULL))
+		return false;
+	if (sscanf(result, "%d\t%127[^\t]\t%d\t%d\t%d\t%d\t%47[^\n]",
+		   &pid, f->name, &f->x, &f->y, &f->w, &f->h, f->address) != 7 ||
+	    pid <= 0 || f->w <= 0 || f->h <= 0 || !f->address[0])
+		return false;
+	f->pid = pid;
+	return true;
+}
+
+static void remember_focus(const struct focused_window *f)
+{
+	focus_pid = f->pid;
+	snprintf(focus_class, sizeof focus_class, "%s", f->name);
+	snprintf(focus_address, sizeof focus_address, "%s", f->address);
+	win_x = f->x; win_y = f->y;
+	win_w = f->w; win_h = f->h;
 }
 
 /* case-insensitive substring match: "brave-browser" matches "Brave" */
@@ -586,8 +620,8 @@ static int name_matches(const char *app_name)
 	char a[128], b[128];
 	snprintf(a, sizeof a, "%s", focus_class);
 	snprintf(b, sizeof b, "%s", app_name);
-	for (char *s = a; *s; s++) *s = (char)tolower(*s);
-	for (char *s = b; *s; s++) *s = (char)tolower(*s);
+	for (char *s = a; *s; s++) *s = (char)tolower((unsigned char)*s);
+	for (char *s = b; *s; s++) *s = (char)tolower((unsigned char)*s);
 	return strstr(a, b) != NULL || strstr(b, a) != NULL;
 }
 /*
@@ -645,9 +679,7 @@ static void add_hint(AtspiAccessible *acc, int elem_x, int elem_y,
 
 static int rect_visible(AtspiRect *r)
 {
-	return r->width >= 8 && r->height >= 8 &&
-	       r->x + r->width > out_x && r->x < out_x + scr_w &&
-	       r->y + r->height > out_y && r->y < out_y + scr_h;
+	return r->width >= 8 && r->height >= 8;
 }
 
 static void walk(AtspiAccessible *node, int depth)
@@ -730,7 +762,9 @@ static void walk(AtspiAccessible *node, int depth)
 					int wx0 = win_x - out_x, wy0 = win_y - out_y;
 					if (ex < wx0 || ey < wy0 ||
 					    ex + ew > wx0 + win_w ||
-					    ey + eh > wy0 + win_h) {
+					    ey + eh > wy0 + win_h ||
+					    ex + ew / 2 < 0 || ex + ew / 2 >= scr_w ||
+					    ey + eh / 2 < 0 || ey + eh / 2 >= scr_h) {
 						g_boxed_free(ATSPI_TYPE_RECT, r);
 						g_clear_error(&err);
 						goto descend;
@@ -762,7 +796,8 @@ descend:;
 			continue;
 		}
 		walk(child, depth + 1);
-		g_object_unref(child);
+		if (child)
+			g_object_unref(child);
 	}
 }
 
@@ -792,39 +827,63 @@ static void assign_labels(void)
  * Read keys directly from the kernel input device with EVIOCGRAB, so the
  * overlay surface doesn't need keyboard focus and the app's menus stay open.
  */
+static bool modifiers_released(int fd)
+{
+	static const unsigned modifiers[] = {
+		KEY_LEFTCTRL, KEY_RIGHTCTRL, KEY_LEFTALT, KEY_RIGHTALT,
+		KEY_LEFTMETA, KEY_RIGHTMETA, KEY_LEFTSHIFT, KEY_RIGHTSHIFT,
+	};
+	const uint64_t end = monotonic_ms() + 700;
+	while (running && !stop_requested && monotonic_ms() < end) {
+		unsigned char held[(KEY_CNT + 7) / 8] = {0};
+		bool clear = true;
+		if (ioctl(fd, EVIOCGKEY(sizeof held), held) < 0)
+			return false;
+		for (size_t i = 0; i < sizeof modifiers / sizeof modifiers[0]; i++) {
+			unsigned key = modifiers[i];
+			clear &= !(held[key / 8] & (1u << (key % 8)));
+		}
+		if (clear)
+			return true;
+		usleep(10000);
+	}
+	return false;
+}
+
 static int find_keyboard(void)
 {
-	for (int n = 0; n < 32; n++) {
-		char path[64];
-		snprintf(path, sizeof path, "/dev/input/event%d", n);
-		int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC); /* EVIOCGRAB needs write */
-		if (fd < 0)
-			continue;
-		unsigned long bits[4] = {0};
-		int rc = ioctl(fd, EVIOCGBIT(EV_KEY, sizeof bits), bits);
-		if (rc > 0) {
-			/* keyboard if it reports KEY_A through KEY_Z */
-			int ka = !!(bits[KEY_A / 64] & (1UL << (KEY_A % 64)));
-			int kz = !!(bits[KEY_Z / 64] & (1UL << (KEY_Z % 64)));
-			if (ka && kz) {
-				/*
-				 * Try to grab the device exclusively. The real
-				 * keyboard is often already grabbed by keyd —
-				 * its virtual keyboard (event20+) is usually free
-				 * and forwards every key event the same way.
-				 */
-				if (ioctl(fd, EVIOCGRAB, 1) == 0) {
-					char name[128] = {0};
-					ioctl(fd, EVIOCGNAME(sizeof name), name);
-					logf_("grabbed keyboard: %s (%s)", name[0]?name:"?", path);
-					return fd;
-				}
-				logf_("kbd %s: EVIOCGRAB busy, trying next", path);
-			}
-		}
-		close(fd);
+	glob_t devices = {0};
+	int grabbed = -1;
+	if (glob("/dev/input/event*", 0, NULL, &devices) != 0) {
+		globfree(&devices);
+		return -1;
 	}
-	return -1;
+	/* Prefer the active keyd remap device, then try ordinary keyboards.
+	 * No root, udev edits, permission grants, or persistent daemon. */
+	for (int pass = 0; pass < 2 && grabbed < 0; pass++) {
+		for (size_t i = 0; i < devices.gl_pathc; i++) {
+			int fd = open(devices.gl_pathv[i], O_RDWR | O_NONBLOCK | O_CLOEXEC);
+			if (fd < 0)
+				continue;
+			unsigned char bits[(KEY_CNT + 7) / 8] = {0};
+			char name[128] = {0};
+			ioctl(fd, EVIOCGNAME(sizeof name - 1), name);
+			bool keyd = strstr(name, "keyd virtual keyboard") != NULL;
+			if ((pass == 0) == keyd &&
+			    ioctl(fd, EVIOCGBIT(EV_KEY, sizeof bits), bits) > 0 &&
+			    (bits[KEY_A / 8] & (1u << (KEY_A % 8))) &&
+			    (bits[KEY_Z / 8] & (1u << (KEY_Z % 8))) &&
+			    (bits[KEY_ESC / 8] & (1u << (KEY_ESC % 8))) &&
+			    modifiers_released(fd) &&
+			    ioctl(fd, EVIOCGRAB, 1) == 0) {
+				grabbed = fd;
+				break;
+			}
+			close(fd);
+		}
+	}
+	globfree(&devices);
+	return grabbed;
 }
 
 /* evdev code → ASCII for our hint letters. */
@@ -843,129 +902,155 @@ static char evdev_to_char(int code)
 	return 0;
 }
 
-static void handle_key_event(struct input_event *ev)
+static void send_motion(void *data, double dx, double dy)
 {
-	if (ev->type != EV_KEY || ev->value != 1) /* presses only */
+	(void)data;
+	zwlr_virtual_pointer_v1_motion(vptr, (uint32_t)monotonic_ms(),
+				      wl_fixed_from_double(dx), wl_fixed_from_double(dy));
+	zwlr_virtual_pointer_v1_frame(vptr);
+}
+
+static void send_button(void *data, unsigned button, bool pressed)
+{
+	(void)data;
+	zwlr_virtual_pointer_v1_button(vptr, (uint32_t)monotonic_ms(), button,
+				       pressed ? WL_POINTER_BUTTON_STATE_PRESSED :
+						  WL_POINTER_BUTTON_STATE_RELEASED);
+	zwlr_virtual_pointer_v1_frame(vptr);
+}
+
+static void send_scroll(void *data, int steps)
+{
+	(void)data;
+	zwlr_virtual_pointer_v1_axis_discrete(vptr, (uint32_t)monotonic_ms(),
+					     WL_POINTER_AXIS_VERTICAL_SCROLL,
+					     wl_fixed_from_int(15 * steps), steps);
+	zwlr_virtual_pointer_v1_axis_source(vptr, WL_POINTER_AXIS_SOURCE_WHEEL);
+	zwlr_virtual_pointer_v1_frame(vptr);
+}
+
+static void start_pointer_mode(void)
+{
+	mode = POINTER;
+	pointer_begin(&pointer, (struct pointer_sink){
+		.motion = send_motion, .button = send_button, .scroll = send_scroll
+	});
+}
+
+static bool warp_to_hint(const struct hint *hint)
+{
+	/* Manager v2 binds the original hint pointer to the overlay's output.
+	 * v1 cannot identify an output, so never guess on a multi-output layout.
+	 * Absolute arguments are unsigned coordinates, NOT Wayland fixed-point. */
+	if ((zwlr_virtual_pointer_manager_v1_get_version(vptr_mgr) < 2 &&
+	     output_count != 1) || scr_w <= 1 || scr_h <= 1 ||
+	    hint->target_x < 0 || hint->target_x >= scr_w ||
+	    hint->target_y < 0 || hint->target_y >= scr_h)
+		return false;
+	zwlr_virtual_pointer_v1_motion_absolute(vptr, (uint32_t)monotonic_ms(),
+						(uint32_t)hint->target_x,
+						(uint32_t)hint->target_y,
+						(uint32_t)scr_w, (uint32_t)scr_h);
+	zwlr_virtual_pointer_v1_frame(vptr);
+	/* Synchronize the warp so the following click is not sent to the old target. */
+	return wl_display_roundtrip(dpy) >= 0;
+}
+
+static void activate_hint(const struct hint *hint)
+{
+	struct focused_window current = {0};
+	if (!query_focus(&current) || strcmp(current.address, focus_address) ||
+	    current.x != win_x || current.y != win_y ||
+	    current.w != win_w || current.h != win_h) {
+		fprintf(stderr, "hintbox: focus changed; reopen the hints\n");
+		exit_code = 1;
+		running = 0;
+		return;
+	}
+	if (stop_requested) {
+		running = 0;
+		return;
+	}
+
+	if (mode == HINT_CLICK && hint->acc) {
+		g_autoptr(GError) err = NULL;
+		AtspiAction *action = atspi_accessible_get_action_iface(hint->acc);
+		bool acted = action && atspi_action_get_n_actions(action, &err) > 0 &&
+			     !err && atspi_action_do_action(action, 0, &err) && !err;
+		g_clear_object(&action);
+		if (acted) {
+			running = 0;
+			return;
+		}
+	}
+	if (!warp_to_hint(hint) || !running || stop_requested) {
+		fprintf(stderr, "hintbox: could not safely move to that hint\n");
+		exit_code = 1;
+		running = 0;
+		return;
+	}
+
+	if (mode == HINT_MOVE) {
+		zwlr_layer_surface_v1_destroy(hint_layer);
+		hint_layer = NULL;
+		wl_surface_destroy(hint_surface);
+		hint_surface = NULL;
+		/* Leave any monitor-specific binding behind for free cursor movement. */
+		zwlr_virtual_pointer_v1_destroy(vptr);
+		vptr = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(vptr_mgr, seat);
+		start_pointer_mode();
+		return;
+	}
+	send_button(NULL, BTN_LEFT, true);
+	if (wl_display_flush(dpy) >= 0)
+		usleep(30000);
+	send_button(NULL, BTN_LEFT, false);
+	running = 0;
+}
+
+static bool lookup_hint(const char *prefix, size_t len, size_t *found, void *data)
+{
+	(void)data;
+	for (size_t i = 0; i < nr_hints; i++)
+		if (hint_matches(hints[i].visible, hints[i].label, prefix, len)) {
+			*found = i;
+			return true;
+		}
+	return false;
+}
+
+static void handle_hint_key(const struct input_event *ev)
+{
+	if (ev->value != 1)
 		return;
 	if (ev->code == KEY_ESC) {
 		running = 0;
 		return;
 	}
 	if (ev->code == KEY_BACKSPACE) {
-		if (type_len > 0) {
+		if (type_len) {
 			type_buf[--type_len] = 0;
 			redraw_hints();
 		}
 		return;
 	}
-	char c = evdev_to_char(ev->code);
-	if (!c)
+	char letter = evdev_to_char(ev->code);
+	if (!letter)
 		return;
-	logf_("key: '%c' evcode=%d", c, ev->code);
-
-	if (type_len == 0) {
-		gboolean starts = FALSE;
-		for (size_t i = 0; i < nr_hints; i++)
-			if (hints[i].visible && hints[i].label[0] == c)
-				starts = TRUE;
-		if (!starts)
-			return;
-	}
-	if (type_len < 2) {
-		type_buf[type_len++] = c;
-		type_buf[type_len] = 0;
+	size_t found = SIZE_MAX;
+	if (hint_type(type_buf, &type_len, letter, &found, lookup_hint, NULL) == HINT_PICK && found < nr_hints)
+		activate_hint(&hints[found]);
+	else
 		redraw_hints();
-	}
-}
-
-/* ---------------- pointer warp + click ---------------- */
-
-static void warp_and_click(int x, int y)
-{
-	/*
-	 * CRITICAL: motion events are buffered by the compositor until a frame
-	 * event arrives. warpd's discovery loop omitted the frame on Hyprland and
-	 * never moved. We always pair motion with frame, and pair button presses
-	 * with a small delay so apps see a real press/release cycle.
-	 */
-	zwlr_virtual_pointer_v1_motion_absolute(vptr, 0,
-						wl_fixed_from_int(out_x + x),
-						wl_fixed_from_int(out_y + y),
-						wl_fixed_from_int(scr_w - 1),
-						wl_fixed_from_int(scr_h - 1));
-	zwlr_virtual_pointer_v1_frame(vptr);
-	wl_display_flush(dpy);
-
-	/* let the compositor land the pointer before clicking */
-	usleep(50 * 1000);
-
-	zwlr_virtual_pointer_v1_button(vptr, 0, 272, 1); /* BTN_LEFT down */
-	zwlr_virtual_pointer_v1_frame(vptr);
-	wl_display_flush(dpy);
-	usleep(30 * 1000);
-	zwlr_virtual_pointer_v1_button(vptr, 0, 272, 0); /* BTN_LEFT up */
-	zwlr_virtual_pointer_v1_frame(vptr);
-	wl_display_flush(dpy);
-}
-
-/* ---------------- hint selection state machine ---------------- */
-
-static void match_and_act(void)
-{
-	if (type_len < 2)
-		return; /* need both letters */
-
-	for (size_t i = 0; i < nr_hints; i++) {
-		if (hints[i].acc &&
-		    strcmp(type_buf, hints[i].label) == 0) {
-			GError *err = NULL;
-			AtspiAction *act = ATSPI_ACTION(hints[i].acc);
-			gint nactions = atspi_action_get_n_actions(act, &err);
-			if (!err && nactions > 0) {
-				gchar *target_name = atspi_accessible_get_name(
-					hints[i].acc, NULL);
-				gchar *action_name = atspi_action_get_name(act, 0, NULL);
-				/* Invoke the accessible action directly when it succeeds. */
-				gboolean invoked = atspi_action_do_action(act, 0, &err);
-				if (invoked && !err) {
-					logf_("matched %s: AT-SPI action '%s' invoked on '%s'",
-					      type_buf,
-					      action_name ? action_name : "<unnamed>",
-					      target_name ? target_name : "<unnamed>");
-					g_free(action_name);
-					g_free(target_name);
-					running = 0;
-					return;
-				}
-				logf_("matched %s: AT-SPI action '%s' on '%s' was not invoked; falling back to pointer click",
-				      type_buf,
-				      action_name ? action_name : "<unnamed>",
-				      target_name ? target_name : "<unnamed>");
-				g_free(action_name);
-				g_free(target_name);
-			}
-			if (err)
-				g_clear_error(&err);
-		}
-		if (strcmp(hints[i].label, type_buf) == 0) {
-			/* fallback: pass-through overlay, then warp + click the target center */
-			logf_("matched %s: pointer click at %d,%d", type_buf,
-			      hints[i].target_x, hints[i].target_y);
-			warp_and_click(hints[i].target_x, hints[i].target_y);
-			running = 0;
-			return;
-		}
-	}
-	/* no match: reset and keep going */
-	type_len = 0;
-	type_buf[0] = 0;
 }
 
 /* ---------------- teardown ---------------- */
 
 static void cleanup(void)
 {
-	/* release the evdev grab so the app's keyboard works again */
+	/* Release simulated buttons before dropping the pointer or keyboard. */
+	if (mode == POINTER && pointer.out.button)
+		pointer_release(&pointer);
 	if (kbd_fd >= 0) {
 		ioctl(kbd_fd, EVIOCGRAB, 0);
 		close(kbd_fd);
@@ -980,11 +1065,18 @@ static void cleanup(void)
 		wl_surface_destroy(hint_surface);
 	if (vptr)
 		zwlr_virtual_pointer_v1_destroy(vptr);
+	if (lock_notification)
+		hyprland_lock_notification_v1_destroy(lock_notification);
+	if (lock_notifier)
+		hyprland_lock_notifier_v1_destroy(lock_notifier);
 	wl_display_flush(dpy);
 	wl_display_disconnect(dpy);
-	if (a11y_loop)
+	if (a11y_loop) {
 		g_main_loop_unref(a11y_loop);
-	atspi_exit();
+		atspi_exit();
+	}
+	if (lock_fd >= 0)
+		close(lock_fd);
 }
 
 /*
@@ -1033,144 +1125,182 @@ static void enable_a11y(void)
 
 /* ---------------- main ---------------- */
 
-int main(void)
+static void usage(FILE *stream)
 {
-	/* AT-SPI needs a GLib main loop context for its D-Bus traffic */
+	fputs("Usage: hintbox [--pointer | --hint-move | --help]\n"
+	      "  default      Select a two-letter hint to activate a control.\n"
+	      "  --hint-move  Select a hint to move there (no click), then steer.\n"
+	      "  --pointer    Steer the pointer without hints.\n"
+	      "  Arrows/HJKL move, Shift fine, Space/Enter left-click,\n"
+	      "  comma middle-click, period right-click, PgUp/PgDn or Y/E scroll,\n"
+	      "  V toggles drag, Esc exits; idle timeout 60 seconds.\n", stream);
+}
+
+static bool prepare_hints(void)
+{
+	if (!compositor || !shm || !layer_shell || !xdg_output_mgr || !wl_output)
+		die("missing Wayland globals for hints: compositor, shm, layer-shell or xdg-output");
+	xdg_output = zxdg_output_manager_v1_get_xdg_output(xdg_output_mgr, wl_output);
+	zxdg_output_v1_add_listener(xdg_output, &xdg_output_listener, NULL);
+	dispatch_roundtrip();
+	if (!got_geometry || scr_w <= 0 || scr_h <= 0)
+		die("did not receive valid output geometry");
+
 	atspi_init();
 	enable_a11y();
 	a11y_loop = g_main_loop_new(NULL, FALSE);
 
-	dpy = wl_display_connect(NULL);
-	if (!dpy)
-		die("cannot connect to wayland display");
-
-	registry = wl_display_get_registry(dpy);
-	wl_registry_add_listener(registry, &registry_listener, NULL);
-
-	/* Round 1: bind globals */
-	dispatch_roundtrip();
-	registry_roundtrip_done = 1;
-
-#ifdef HINTBOX_DEBUG
-	fprintf(stderr, "hintbox: compositor=%p shm=%p seat=%p layer_shell=%p vptr_mgr=%p xdg_output_mgr=%p\n",
-		(void *)compositor, (void *)shm, (void *)seat, (void *)layer_shell,
-		(void *)vptr_mgr, (void *)xdg_output_mgr);
-#endif
-
-	if (!compositor || !shm || !seat || !layer_shell || !vptr_mgr)
-		die("missing wayland globals (need compositor, shm, seat, zwlr_layer_shell_v1, zwlr_virtual_pointer_manager_v1)");
-
-	/* virtual pointer */
-	vptr = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(vptr_mgr, seat);
-
-	/* output geometry */
-	if (wl_output) {
-		xdg_output = zxdg_output_manager_v1_get_xdg_output(xdg_output_mgr, wl_output);
-		zxdg_output_v1_add_listener(xdg_output, &xdg_output_listener, NULL);
-	} else {
-		die("no output found");
-	}
-
-	/* Round 2: receive geometry only (keymap is unused now) */
-	dispatch_roundtrip();
-	if (!got_geometry)
-		die("did not receive output geometry");
-
-	/*
-	 * Only hint the app that currently owns the focused window, so the
-	 * keybind is usable from any context (no hints over other apps).
-	 * Terminal-focused is the honest case: terminals expose no a11y tree,
-	 * so 0 hints is the correct answer — hintbox exits with the message
-	 * below. No fallback to the previous window: the user asked for the
-	 * app they're focusing on, not the one they just left.
-	 */
-	get_focused_window();
-	logf_("focused pid=%d class='%s' window=%d,%d %dx%d (focus filter %s)",
-	      focus_pid, focus_class, win_x, win_y, win_w, win_h,
-	      focus_pid ? "active" : "INACTIVE - hinting everything");
-
-	/*
-	 * AT-SPI trees populate lazily: an app that just opened (or was just
-	 * focused) may not have exposed its window yet. Poll briefly before
-	 * giving up so launching hintbox right after opening a window works.
-	 */
-	nr_hints = 0;
+	struct focused_window window = {0};
+	if (!query_focus(&window))
+		die("could not identify the focused window; no hints were shown");
 	AtspiAccessible *desktop = atspi_get_desktop(0);
 	if (!desktop)
-		die("cannot reach AT-SPI desktop (is the a11y bus running?)");
-
-	walk(desktop, 0);
-	logf_("walk #1 done: %zu hints", nr_hints);
-	pid_t known_focus = focus_pid;
-	char known_class[128];
-	snprintf(known_class, sizeof known_class, "%s", focus_class);
-	int known_x = win_x, known_y = win_y, known_w = win_w, known_h = win_h;
-	for (int tries = 0; nr_hints == 0 && tries < 15; tries++) {
-		usleep(100 * 1000);
-		get_focused_window(); /* focus may land late */
-		if (!focus_pid) {
-			/* hyprctl hiccup: keep the last known focus, never unfilter */
-			focus_pid = known_focus;
-			snprintf(focus_class, sizeof focus_class, "%s", known_class);
-			win_x = known_x; win_y = known_y;
-			win_w = known_w; win_h = known_h;
-		}
+		die("cannot reach AT-SPI desktop (is the accessibility bus running?)");
+	/* Accessibility trees can populate shortly after opening an app. */
+	for (int tries = 0; tries < 16 && !stop_requested && running; tries++) {
+		remember_focus(&window);
 		walk(desktop, 0);
+		if (nr_hints || tries == 15)
+			break;
+		usleep(100 * 1000);
+		if (!query_focus(&window))
+			break;
 	}
+	g_object_unref(desktop);
+	if (!running || stop_requested)
+		return false;
 	assign_labels();
 	place_hints();
-
-	logf_("%zu hints collected", nr_hints);
-
-#ifdef HINTBOX_DEBUG
-	fprintf(stderr, "hintbox: %zu hints collected\n", nr_hints);
-#endif
-
-	if (nr_hints == 0)
-		die("no clickable elements found (apps that expose no a11y tree - like terminals - can't be hinted)");
-
+	if (!nr_hints)
+		die("no clickable elements found; try hintbox --pointer");
 	draw_hints(hints, nr_hints);
-	wl_display_flush(dpy);
-	logf_("overlay drawn (%dx%d at %d,%d), evdev keyboard active", scr_w, scr_h, out_x, out_y);
+	return running && !stop_requested;
+}
 
-	/*
-	 * Keyboard: evdev gives us every press without a focused surface.
-	 * EVIOCGRAB on the real device is set up lazily here so the menu can
-	 * close cleanly before we steal its keyboard.
-	 */
-	/* find_keyboard() already EVIOCGRABs the device it returns. */
+static void run_keys(void)
+{
 	kbd_fd = find_keyboard();
 	if (kbd_fd < 0)
-		die("cannot open a keyboard device for evdev grab");
-
-	/* process events until a hint completes or Esc */
-	struct pollfd pfds[2] = {
+		die("cannot grab the session keyboard; release shortcut modifiers and check input access");
+	/* Lock events have priority over input. Recheck after the grab and before
+	 * reading a single key. On exit cleanup immediately drops the grab. */
+	if (wl_display_roundtrip(dpy) < 0) {
+		exit_code = 1;
+		return;
+	}
+	struct pollfd pfds[] = {
 		{ .fd = wl_display_get_fd(dpy), .events = POLLIN },
-		{ .fd = kbd_fd,                   .events = POLLIN },
+		{ .fd = kbd_fd, .events = POLLIN },
 	};
-	while (running) {
-		check_display();
-		if (!running) break;
-		match_and_act();
-		if (!running) break;
-
-		wl_display_flush(dpy);
-		int r = poll(pfds, 2, 200);
-		if (r < 0) {
-			if (errno == EINTR) continue;
-			die("poll failed");
+	uint64_t last_input = monotonic_ms();
+	while (running && !stop_requested) {
+		uint64_t now = monotonic_ms();
+		if (now - last_input >= 60000)
+			break;
+		if (mode == POINTER)
+			pointer_tick(&pointer, now);
+		pfds[0].events = POLLIN;
+		if (wl_display_flush(dpy) < 0) {
+			if (errno != EAGAIN) {
+				exit_code = 1;
+				break;
+			}
+			pfds[0].events |= POLLOUT;
 		}
-		if (pfds[1].revents & POLLIN) {
+		const int timeout = mode == POINTER && pointer_moving(&pointer) ? 16 : 200;
+		if (poll(pfds, 2, timeout) < 0) {
+			if (errno == EINTR)
+				continue;
+			exit_code = 1;
+			break;
+		}
+		if ((pfds[0].revents | pfds[1].revents) & (POLLERR | POLLHUP | POLLNVAL)) {
+			exit_code = 1;
+			break;
+		}
+		if ((pfds[0].revents & POLLIN) && wl_display_dispatch(dpy) < 0) {
+			exit_code = 1;
+			break;
+		}
+		if (!(pfds[1].revents & POLLIN))
+			continue;
+		for (unsigned i = 0; i < 64 && running && !stop_requested; i++) {
 			struct input_event ev;
-			while (read(kbd_fd, &ev, sizeof ev) == sizeof ev)
-				handle_key_event(&ev);
-		}
-		if (pfds[0].revents & POLLIN) {
-			check_display();
-			wl_display_dispatch(dpy);
+			ssize_t n = read(kbd_fd, &ev, sizeof ev);
+			if (n < 0 && errno == EINTR)
+				continue;
+			if (n < 0 && errno == EAGAIN)
+				break;
+			if (n != sizeof ev || (ev.type == EV_SYN && ev.code == SYN_DROPPED)) {
+				/* Do not leave a simulated button held when input is lost. */
+				exit_code = 1;
+				running = 0;
+				break;
+			}
+			if (ev.type != EV_KEY)
+				continue;
+			if (ev.value == 1)
+				last_input = monotonic_ms();
+			if (mode == POINTER) {
+				pointer_key(&pointer, ev.code, ev.value, monotonic_ms());
+				if (pointer.cancelled)
+					running = 0;
+			} else {
+				handle_hint_key(&ev);
+			}
 		}
 	}
+}
 
+int main(int argc, char **argv)
+{
+	if (argc == 2 && !strcmp(argv[1], "--help")) {
+		usage(stdout);
+		return 0;
+	}
+	if (argc == 2 && !strcmp(argv[1], "--pointer"))
+		mode = POINTER;
+	else if (argc == 2 && !strcmp(argv[1], "--hint-move"))
+		mode = HINT_MOVE;
+	else if (argc != 1) {
+		usage(stderr);
+		return 2;
+	}
+
+	setup_modal_session();
+	dpy = wl_display_connect(NULL);
+	if (!dpy)
+		die("cannot connect to Wayland display");
+	registry = wl_display_get_registry(dpy);
+	wl_registry_add_listener(registry, &registry_listener, NULL);
+	dispatch_roundtrip();
+
+	if (!seat || !vptr_mgr)
+		die("missing compositor virtual-pointer protocol or Wayland seat");
+	if (mode != HINT_CLICK && !lock_notifier)
+		die("pointer modes require Hyprland's lock-notification protocol");
+	if (lock_notifier) {
+		lock_notification = hyprland_lock_notifier_v1_get_lock_notification(lock_notifier);
+		hyprland_lock_notification_v1_add_listener(lock_notification, &lock_listener, NULL);
+		dispatch_roundtrip();
+		if (!running || stop_requested) {
+			cleanup();
+			return exit_code;
+		}
+	}
+	if (mode != POINTER && wl_output &&
+	    zwlr_virtual_pointer_manager_v1_get_version(vptr_mgr) >= 2)
+		vptr = zwlr_virtual_pointer_manager_v1_create_virtual_pointer_with_output(
+			vptr_mgr, seat, wl_output);
+	else
+		vptr = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(vptr_mgr, seat);
+	if (mode == POINTER)
+		start_pointer_mode();
+	else if (!prepare_hints()) {
+		cleanup();
+		return exit_code;
+	}
+	run_keys();
 	cleanup();
 	return exit_code;
 }

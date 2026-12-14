@@ -15,7 +15,7 @@ elements that an application does not make accessible.
 - Hyprland, with `hyprctl` available for focused-window information
 - Wayland compositor protocols: layer shell, virtual pointer, and xdg-output
 - `make`, a C compiler, `pkg-config`, `wayland-scanner`, and Python 3
-- `wayland-client`, `libxkbcommon`, and Cairo development files
+- `wayland-client` and Cairo development files
 - AT-SPI, GLib, and GIO development files (`atspi-2`, `glib-2.0`, `gio-2.0` pkg-config modules)
 - A running session D-Bus and application accessibility bridges that expose controls
 
@@ -70,6 +70,68 @@ not receive a badge.
 `hintbox-focused-pids` is a helper used to find the focused Hyprland window.
 Keep it next to the executable or put it on `PATH`; it uses `hyprctl`.
 
+### Keyboard pointer (optional)
+
+The existing two-letter hint mode and its shortcut are unchanged. The new
+modes are separate commands; bind them if you want, using combinations not
+already listed in `hyprctl binds`. These are examples, not changes to your config:
+
+```lua
+hl.bind("SUPER + ALT + C", hl.dsp.exec_cmd("hintbox --pointer"), { release = true, description = "Keyboard pointer" })
+hl.bind("SUPER + ALT + V", hl.dsp.exec_cmd("hintbox --hint-move"), { release = true, description = "Hints: move then steer" })
+```
+
+| Pointer-mode key | Action |
+| --- | --- |
+| Arrows or physical H/J/K/L | Tap to nudge, hold to move faster |
+| Shift + movement | Fine movement, useful for small targets |
+| Space or Enter | Left click |
+| Comma / period | Middle / right click |
+| Page Up / Page Down (or Y / E) | Scroll up / down |
+| V | Hold left button for drag; V again to drop |
+| Esc | Exit and release any held button |
+
+`--pointer` starts from the current cursor and still works in apps that have
+no accessibility tree. `--hint-move` picks a two-letter hint, moves the pointer
+there without clicking, then uses the same keys. Keyboard bindings use physical
+positions so arrows still work on layouts without Latin letters. Tabs, apps,
+or hint labels do not receive movement keys while pointer mode is active.
+
+Hintbox uses your existing session access to the keyboard device. It never
+needs to run as root. On Hyprland the pointer modes require the compositor's
+lock-notification protocol, so they don't grab input over a locked session.
+Release shortcut modifiers before steering. The keyboard grab also ends on
+disconnect, session lock, termination, or 60 seconds with no new key press.
+Escape releases a held drag at the current location; that is a drop, not undo.
+Ordinary runs don't write key or control names to a log.
+
+### Test or package without installing
+
+Run `make check` for offline C state-machine and window-selection tests
+(Linux headers, C compiler, Python 3; no compositor or AT-SPI required).
+Run `make` for a native build. For a live smoke test, use a throwaway window
+or page: verify hints are still focused-window only; use a wrong second letter
+and Backspace; check a working app menu and a canvas/terminal lacking hints;
+verify both clicks and scrolling; start a drag and press Escape; open two
+modes at once; and confirm the keyboard returns after locking. On more than
+one output, verify the existing first-output-only hint limitation separately
+from the free pointer. Check both English and Persian keyboard layouts.
+
+The checked-in release `PKGBUILD` intentionally fetches a pinned historical
+GitHub release. To build this exact working tree instead, stage a separate
+local recipe and source archive, then run `makepkg` without `-i`:
+
+```sh
+bash packaging/make-local-package.sh /tmp/hintbox-local-build
+cd /tmp/hintbox-local-build
+makepkg
+```
+
+The destination must not exist yet. Staging is offline, excludes build
+artifacts and untracked files, and checksums the exact archived sources.
+The local package conflicts with the regular package so installing both cannot
+overwrite one another. Running the commands above does not install either.
+
 ## Limitations
 
 - Uses the first output only; multi-monitor support is not implemented.
@@ -85,6 +147,6 @@ see [LICENSE](LICENSE).
 
 The XML files in `protocols/` are redistributed with their upstream copyright
 notices and license terms intact. `wlr-layer-shell-unstable-v1.xml` contains
-Drew DeVault's permissive license terms. The other three protocol XML files
-contain MIT license terms. Those notices are included in each XML file and
+Drew DeVault's permissive license terms. The other three original protocol XML files contain MIT license terms.
+The Hyprland lock-notify XML is BSD-3-Clause, with its notice in the XML. Those notices are included in each XML file and
 apply to those protocol files (and generated protocol code derived from them).
