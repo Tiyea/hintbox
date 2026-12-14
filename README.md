@@ -53,6 +53,24 @@ script checks for the required tools and development libraries, builds the
 program, and installs `hintbox` beside `hintbox-focused-pids`. It does not
 install system packages.
 
+### Install or update from `main`
+
+The original Arch `PKGBUILD` is pinned to older code and does not ship the
+new pointer modes. For the latest source, install the build dependencies
+above, then run these commands as your normal user:
+
+```sh
+git clone --branch main --single-branch https://github.com/Tiyea/hintbox.git
+cd hintbox
+bash ./install.sh
+~/.local/bin/hintbox --help
+```
+
+In an existing clone of `main`, run `git pull --ff-only origin main` and
+rerun `bash ./install.sh`. The two executables are replaced together; your
+Hyprland config is not edited. Check for `--pointer` and `--hint-move` in
+the help output before setting up the shortcuts.
+
 ## Quick start
 
 Pick a mode; no shortcuts are installed automatically.
@@ -116,6 +134,19 @@ Release shortcut modifiers before steering. The keyboard grab also ends on
 disconnect, session lock, termination, or 60 seconds with no new key press.
 Escape releases a held drag at the current location; that is a drop, not undo.
 Ordinary runs don't write key or control names to a log.
+
+### Troubleshooting
+
+- **Shortcut does nothing:** Run `~/.local/bin/hintbox --help` (or use your
+  custom install path). If it works in a terminal, use that full path in
+  your bind, then check `hyprctl configerrors` and `hyprctl binds`.
+- **No letter badges:** Focus a window with accessible buttons, like a
+  browser. Terminals and canvas-based apps may expose no controls. Use
+  `hintbox --pointer` to steer without badges.
+- **Pointer mode won’t start:** Run the command from a terminal in your
+  Hyprland session to see the error. Check that Hyprland provides the
+  lock-notification protocol and that your session can read its keyboard
+  device. Don’t run Hintbox with `sudo`.
 
 ### Test or package without installing
 
